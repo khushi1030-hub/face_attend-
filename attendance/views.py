@@ -14,7 +14,7 @@ from django.contrib.auth import login, logout, update_session_auth_hash
 from django.contrib.auth.forms import AuthenticationForm, PasswordChangeForm
 from django.core.files.base import ContentFile
 from django.core.paginator import Paginator
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Count, Q
 from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -24,7 +24,13 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 from django.utils.http import url_has_allowed_host_and_scheme
 
-from .face_recognition_utils import FaceRecognitionError, decode_data_url, generate_face_encoding, recognize_face
+from .face_recognition_utils import (
+    FaceRecognitionError,
+    decode_data_url,
+    find_matching_student,
+    generate_face_encoding,
+    recognize_face,
+)
 from .forms import StudentForm
 from .models import Attendance, AttendanceSession, Student
 
@@ -129,6 +135,22 @@ def _store_student(form: StudentForm) -> tuple[Student | None, str | None]:
             encoding = None
 
         if encoding is not None:
+            existing_students = Student.objects.exclude(face_encoding="")
+            if student.pk:
+                existing_students = existing_students.exclude(pk=student.pk)
+            matched_student, _distance = find_matching_student(
+                encoding,
+                existing_students.only("id", "name", "roll_number", "face_encoding"),
+            )
+            if matched_student is not None:
+                duplicate_message = (
+                    "You are already registered! Your face is already associated with an existing account "
+                    f"({matched_student.name} · {matched_student.roll_number})."
+                )
+                target = "webcam_image" if webcam_data else "profile_image"
+                form.add_error(None, duplicate_message)
+                form.add_error(target, f"Matched existing student: {matched_student.name} ({matched_student.roll_number}).")
+                return None, "duplicate_face"
             student.face_encoding = json.dumps([float(value) for value in encoding.tolist()])
         if webcam_data and image_source:
             image_bytes, _source = image_source
@@ -164,14 +186,15 @@ def dashboard(request):
     today = _today()
     total_students = Student.objects.count()
     session = AttendanceSession.objects.filter(date=today).first()
-    present_today = absent_today = 0
+    present_today = pending_today = absent_today = 0
     if session:
         present_today = Attendance.objects.filter(session=session, status=Attendance.Status.PRESENT).count()
+        pending_today = Attendance.objects.filter(session=session, status=Attendance.Status.PENDING).count()
         absent_today = Attendance.objects.filter(session=session, status=Attendance.Status.ABSENT).count()
     attendance_percentage = round((present_today / total_students) * 100) if total_students else 0
 
     recent_attendance = Attendance.objects.select_related("student", "session").order_by(
-        "-date", "-time", "student__name"
+        "-date", "-last_scan_at", "-time", "student__name"
     )[:8]
     sessions = list(AttendanceSession.objects.filter(date__lte=today).order_by("-date")[:7])
     sessions.reverse()
@@ -191,11 +214,13 @@ def dashboard(request):
         "absent": chart_absent,
         "total": chart_total,
         "today_present": present_today,
+        "today_pending": pending_today,
         "today_absent": absent_today,
     }
     return render(request, "dashboard.html", {
         "total_students": total_students,
         "present_today": present_today,
+        "pending_today": pending_today,
         "absent_today": absent_today,
         "attendance_percentage": attendance_percentage,
         "today_session": session,
@@ -281,7 +306,8 @@ def student_detail(request, pk):
     total_classes = sessions_since_enrollment.count()
     enrollment_records = student.attendance_records.filter(session__in=sessions_since_enrollment)
     present = enrollment_records.filter(status=Attendance.Status.PRESENT).count()
-    absent = max(total_classes - present, 0)
+    pending = enrollment_records.filter(status=Attendance.Status.PENDING).count()
+    absent = max(total_classes - present - pending, 0)
     percentage = round(present * 100 / total_classes) if total_classes else 0
     history = enrollment_records.select_related("session").order_by("-date", "-time")
     page_obj = Paginator(history, 15).get_page(request.GET.get("page"))
@@ -289,6 +315,7 @@ def student_detail(request, pk):
         "student": student,
         "total_classes": total_classes,
         "present_count": present,
+        "pending_count": pending,
         "absent_count": absent,
         "attendance_percentage": percentage,
         "page_obj": page_obj,
@@ -317,7 +344,107 @@ def mark_attendance_page(request):
     return render(request, "mark_attendance.html", {
         "today_session": session,
         "student_count": Student.objects.count(),
+        "cooldown_seconds": settings.RECOGNITION_COOLDOWN_SECONDS,
+        "min_attendance_minutes": f"{settings.MIN_ATTENDANCE_MINUTES:g}",
     })
+
+
+def _format_record_time(record_date: date, value) -> str:
+    """Format a stored local time field consistently for JSON responses and CSV exports."""
+    if not value:
+        return "—"
+    return timezone.localtime(timezone.make_aware(datetime.combine(record_date, value))).strftime("%I:%M %p")
+
+
+def _update_record_for_scan(
+    record: Attendance,
+    student: Student,
+    mode: str,
+    hold_roll: str,
+    now_dt: datetime,
+    now_time,
+) -> tuple[bool, str, str, int]:
+    """
+    Apply entry/pending/exit state machine to a locked Attendance record.
+    Returns (changed, action, message, cooldown_remaining_seconds).
+    """
+    cooldown_seconds = max(int(getattr(settings, "RECOGNITION_COOLDOWN_SECONDS", 15)), 0)
+    min_minutes = max(float(getattr(settings, "MIN_ATTENDANCE_MINUTES", 0)), 0.0)
+    min_seconds = min_minutes * 60.0
+
+    # Completed session for today (entry + exit already recorded)
+    if record.time is not None and record.exit_time is not None:
+        return False, "completed", "Attendance session already completed today.", 0
+
+    # Open attendance record exists (Entry recorded, Exit pending)
+    if record.time is not None and record.exit_time is None:
+        if mode == "entry":
+            return False, "already_entered", "Entry already recorded (Pending exit).", 0
+        if hold_roll and hold_roll.casefold() == student.roll_number.casefold():
+            return False, "still_present", "Entry recorded (Pending). Step away and re-scan when exiting.", 0
+
+        ref_dt = record.last_scan_at or timezone.make_aware(datetime.combine(record.date, record.time))
+        elapsed = (now_dt - ref_dt).total_seconds()
+        if elapsed < cooldown_seconds:
+            remaining = max(int(round(cooldown_seconds - elapsed)), 1)
+            return False, "cooldown", f"Entry recorded (Pending). Please wait {remaining}s before exit scan.", remaining
+
+        # Perform EXIT
+        record.exit_time = now_time
+        record.last_scan_at = now_dt
+        duration_secs = record.duration_seconds or 0
+        if duration_secs >= min_seconds:
+            record.status = Attendance.Status.PRESENT
+            msg = f"Exit recorded ({record.total_time_spent}). Marked Present."
+        else:
+            record.status = Attendance.Status.ABSENT
+            msg = f"Exit recorded ({record.total_time_spent}). Minimum duration ({min_minutes:g}m) not met; marked Absent."
+        record.save(update_fields=["status", "exit_time", "last_scan_at"])
+        return True, "exit", msg, 0
+
+    # No open entry record yet
+    if mode == "exit":
+        return False, "no_entry", "No open entry record found for today. Scan entry first.", 0
+
+    # Perform ENTRY -> status MUST remain Pending until exit
+    record.time = now_time
+    record.status = Attendance.Status.PENDING
+    record.last_scan_at = now_dt
+    record.save(update_fields=["status", "time", "last_scan_at"])
+    return True, "entry", "Entry recorded. Attendance is Pending until exit.", 0
+
+
+def _apply_attendance_scan(
+    student: Student,
+    session: AttendanceSession,
+    today: date,
+    mode: str,
+    hold_roll: str = "",
+) -> tuple[Attendance, bool, str, str, int]:
+    """Atomically update today's attendance row for an entry or exit face scan."""
+    now_dt = timezone.now()
+    now_time = timezone.localtime(now_dt).time().replace(microsecond=0)
+    try:
+        with transaction.atomic():
+            _create_absent_rows(session)
+            record, _created = Attendance.objects.get_or_create(
+                student=student,
+                date=today,
+                defaults={"session": session, "status": Attendance.Status.ABSENT},
+            )
+            record = Attendance.objects.select_for_update().get(pk=record.pk)
+            changed, action, message, remaining = _update_record_for_scan(
+                record, student, mode, hold_roll, now_dt, now_time
+            )
+            return record, changed, action, message, remaining
+    except IntegrityError:
+        # A parallel camera request may have inserted/updated the same student a moment earlier.
+        with transaction.atomic():
+            record = Attendance.objects.select_for_update().get(student=student, date=today)
+            changed, action, message, remaining = _update_record_for_scan(
+                record, student, mode, hold_roll, now_dt, now_time
+            )
+            return record, changed, action, message, remaining
 
 
 @private_staff_view
@@ -329,7 +456,10 @@ def recognize_attendance(request):
             return JsonResponse({"recognized": False, "attendance_marked": False, "message": "The captured frame is too large. Please try again."}, status=413)
         payload = json.loads(request.body.decode("utf-8"))
         image_data = payload.get("image", "")
-        mode = payload.get("mode", "entry").strip().lower()
+        mode = str(payload.get("mode", "auto") or "auto").strip().lower()
+        if mode not in {"auto", "entry", "exit"}:
+            mode = "auto"
+        hold_roll = str(payload.get("hold_roll", "") or "").strip()
         image_bytes = decode_data_url(image_data, max_bytes=5 * 1024 * 1024)
         students = Student.objects.exclude(face_encoding="").only("id", "name", "roll_number", "face_encoding")
         student, _distance = recognize_face(image_bytes, students)
@@ -347,77 +477,35 @@ def recognize_attendance(request):
                 "attendance_marked": False,
                 "message": "Open today's attendance session before scanning students.",
             }, status=409)
-
-        if mode == "exit":
-            try:
-                with transaction.atomic():
-                    _create_absent_rows(session)
-                    record, _created = Attendance.objects.get_or_create(
-                        student=student,
-                        date=today,
-                        defaults={"session": session, "status": Attendance.Status.ABSENT},
-                    )
-                    record = Attendance.objects.select_for_update().get(pk=record.pk)
-                    if record.status == Attendance.Status.PRESENT:
-                        record.status = Attendance.Status.ABSENT
-                        record.time = None
-                        record.save(update_fields=["status", "time"])
-                        revoked = True
-                    else:
-                        revoked = False
-            except IntegrityError:
-                record = Attendance.objects.get(student=student, date=today)
-                revoked = record.status == Attendance.Status.PRESENT
-                if revoked:
-                    record.status = Attendance.Status.ABSENT
-                    record.time = None
-                    record.save(update_fields=["status", "time"])
-
+        if session.is_finalized:
             return JsonResponse({
                 "recognized": True,
-                "action": "exit",
-                "attendance_marked": revoked,
+                "action": "finalized",
+                "attendance_marked": False,
                 "student_name": student.name,
                 "roll_number": student.roll_number,
-                "message": "Student marked Left Early (attendance revoked)." if revoked else "Student was already marked Absent.",
-                "date": timezone.localtime().date().isoformat(),
-                "time": timezone.localtime().strftime("%I:%M %p"),
-            })
-        else:
-            try:
-                with transaction.atomic():
-                    _create_absent_rows(session)
-                    record, _created = Attendance.objects.get_or_create(
-                        student=student,
-                        date=today,
-                        defaults={"session": session, "status": Attendance.Status.ABSENT},
-                    )
-                    record = Attendance.objects.select_for_update().get(pk=record.pk)
-                    if record.status == Attendance.Status.PRESENT:
-                        marked = False
-                    else:
-                        record.status = Attendance.Status.PRESENT
-                        record.time = timezone.localtime().time().replace(microsecond=0)
-                        record.save(update_fields=["status", "time"])
-                        marked = True
-            except IntegrityError:
-                # A parallel camera request may have marked the same student a moment earlier.
-                record = Attendance.objects.get(student=student, date=today)
-                marked = record.status != Attendance.Status.PRESENT
-                if marked:
-                    record.status = Attendance.Status.PRESENT
-                    record.time = timezone.localtime().time().replace(microsecond=0)
-                    record.save(update_fields=["status", "time"])
-            return JsonResponse({
-                "recognized": True,
-                "action": "entry",
-                "attendance_marked": marked,
-                "student_name": student.name,
-                "roll_number": student.roll_number,
-                "message": "Attendance marked successfully." if marked else "Attendance already marked today.",
-                "date": timezone.localtime().date().isoformat(),
-                "time": timezone.localtime().strftime("%I:%M %p"),
-            })
+                "message": "Today's attendance session has been finalized.",
+            }, status=409)
+
+        record, marked, action, message, cooldown_remaining = _apply_attendance_scan(
+            student, session, today, mode, hold_roll=hold_roll
+        )
+
+        return JsonResponse({
+            "recognized": True,
+            "action": action,
+            "attendance_marked": marked,
+            "status": record.status,
+            "student_name": student.name,
+            "roll_number": student.roll_number,
+            "message": message,
+            "date": today.isoformat(),
+            "time": timezone.localtime().strftime("%I:%M %p"),
+            "entry_time": _format_record_time(record.date, record.time) if record.time else "",
+            "exit_time": _format_record_time(record.date, record.exit_time) if record.exit_time else "",
+            "total_time_spent": record.total_time_spent,
+            "cooldown_remaining": cooldown_remaining,
+        })
     except FaceRecognitionError as error:
         code = 503 if error.code == "backend_unavailable" else 400 if error.code == "invalid_image" else 200
         message = "No face detected. Please position your face inside the detection frame." if error.code == "no_face" else error.message
@@ -428,6 +516,13 @@ def recognize_attendance(request):
             "attendance_marked": False,
             "message": "The camera frame could not be read. Please capture another frame.",
         }, status=400)
+    except DatabaseError:
+        logger.exception("Database error while processing an attendance frame")
+        return JsonResponse({
+            "recognized": False,
+            "attendance_marked": False,
+            "message": "A database error occurred while recording attendance. Please try again.",
+        }, status=500)
     except Exception:
         logger.exception("Unexpected error while processing an attendance frame")
         return JsonResponse({
@@ -438,7 +533,9 @@ def recognize_attendance(request):
 
 
 def _filtered_attendance(request):
-    queryset = Attendance.objects.select_related("student", "session").order_by("-date", "-time", "student__name")
+    queryset = Attendance.objects.select_related("student", "session").order_by(
+        "-date", "-last_scan_at", "-time", "student__name"
+    )
     search = request.GET.get("q", "").strip()
     date_value = request.GET.get("date", "").strip()
     student_value = request.GET.get("student", "").strip()
@@ -475,18 +572,51 @@ def attendance_toggle_status(request, pk):
     """Manually toggle a student's attendance between Present and Absent (e.g. if a student left early)."""
     record = get_object_or_404(Attendance.objects.select_related("student"), pk=pk)
     action = request.POST.get("action", "").strip()
+    now_time = timezone.localtime().time().replace(microsecond=0)
 
-    if action == "mark_absent" or (not action and record.status == Attendance.Status.PRESENT):
+    if action == "mark_absent" or (not action and record.status in {Attendance.Status.PRESENT, Attendance.Status.PENDING}):
         record.status = Attendance.Status.ABSENT
         record.time = None
-        record.save(update_fields=["status", "time"])
-        messages.warning(request, f"{record.student.name} marked Absent (attendance revoked / left early).")
+        record.exit_time = None
+        record.last_scan_at = None
+        record.save(update_fields=["status", "time", "exit_time", "last_scan_at"])
+        messages.warning(request, f"{record.student.name} marked Absent.")
     elif action == "mark_present" or (not action and record.status == Attendance.Status.ABSENT):
         record.status = Attendance.Status.PRESENT
-        record.time = timezone.localtime().time().replace(microsecond=0)
-        record.save(update_fields=["status", "time"])
+        if record.time is None:
+            record.time = now_time
+        if record.exit_time is None:
+            record.exit_time = now_time
+        record.last_scan_at = timezone.now()
+        record.save(update_fields=["status", "time", "exit_time", "last_scan_at"])
         messages.success(request, f"{record.student.name} manually marked Present.")
 
+    next_url = request.POST.get("next") or request.META.get("HTTP_REFERER") or ""
+    if not url_has_allowed_host_and_scheme(next_url, {request.get_host()}, require_https=request.is_secure()):
+        next_url = "dashboard"
+    return redirect(next_url)
+
+
+@private_staff_view
+@require_POST
+def finalize_session(request):
+    """Finalize today's opened session: any remaining Pending students without exit become Absent."""
+    today = _today()
+    session = AttendanceSession.objects.filter(date=today).first()
+    if session is None:
+        messages.error(request, "No attendance session has been opened for today.")
+        return redirect("dashboard")
+    with transaction.atomic():
+        pending_count = Attendance.objects.filter(session=session, status=Attendance.Status.PENDING).update(
+            status=Attendance.Status.ABSENT
+        )
+        if not session.is_finalized:
+            session.finalized_at = timezone.now()
+            session.save(update_fields=["finalized_at"])
+    messages.info(
+        request,
+        f"Today's session finalized ({pending_count} pending record{'s' if pending_count != 1 else ''} marked Absent).",
+    )
     next_url = request.POST.get("next") or request.META.get("HTTP_REFERER") or ""
     if not url_has_allowed_host_and_scheme(next_url, {request.get_host()}, require_https=request.is_secure()):
         next_url = "dashboard"
@@ -509,14 +639,16 @@ def attendance_export(request):
     response["Content-Disposition"] = 'attachment; filename="attendance_export.csv"'
     response["Cache-Control"] = "private, no-store"
     writer = csv.writer(response)
-    writer.writerow(["Student Name", "Roll Number", "Branch", "Date", "Time", "Status"])
+    writer.writerow(["Student Name", "Roll Number", "Branch", "Date", "Entry Time", "Exit Time", "Total Time Spent", "Status"])
     for record in queryset.iterator(chunk_size=500):
         writer.writerow([
             _safe_csv_text(record.student.name),
             _safe_csv_text(record.student.roll_number),
             _safe_csv_text(record.student.branch),
             record.date.strftime("%d-%m-%Y"),
-            timezone.localtime(timezone.make_aware(datetime.combine(record.date, record.time))).strftime("%I:%M %p") if record.time else "—",
+            _format_record_time(record.date, record.time),
+            _format_record_time(record.date, record.exit_time),
+            record.total_time_spent,
             record.status,
         ])
     return response
@@ -534,6 +666,8 @@ def settings_view(request):
         "form": form,
         "timezone_name": timezone.get_current_timezone_name(),
         "recognition_tolerance": f"{settings.FACE_RECOGNITION_TOLERANCE:.2f}",
+        "min_attendance_minutes": f"{settings.MIN_ATTENDANCE_MINUTES:g}",
+        "cooldown_seconds": settings.RECOGNITION_COOLDOWN_SECONDS,
     })
 
 

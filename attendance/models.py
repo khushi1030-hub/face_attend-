@@ -1,4 +1,6 @@
 """Database models for students, opened class days, and attendance."""
+from datetime import datetime
+
 from django.conf import settings
 from django.db import models
 from django.db.models.functions import Lower
@@ -36,10 +38,15 @@ class AttendanceSession(models.Model):
         blank=True,
         related_name="attendance_sessions_opened",
     )
+    finalized_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
 
     class Meta:
         ordering = ["-date"]
+
+    @property
+    def is_finalized(self) -> bool:
+        return self.finalized_at is not None
 
     def __str__(self) -> str:
         return f"Attendance session — {self.date:%d %b %Y}"
@@ -47,6 +54,7 @@ class AttendanceSession(models.Model):
 
 class Attendance(models.Model):
     class Status(models.TextChoices):
+        PENDING = "Pending", "Pending"
         PRESENT = "Present", "Present"
         ABSENT = "Absent", "Absent"
 
@@ -54,11 +62,13 @@ class Attendance(models.Model):
     session = models.ForeignKey(AttendanceSession, on_delete=models.CASCADE, related_name="records")
     date = models.DateField(default=timezone.localdate)
     time = models.TimeField(null=True, blank=True)
-    status = models.CharField(max_length=8, choices=Status.choices, default=Status.ABSENT)
+    exit_time = models.TimeField(null=True, blank=True)
+    last_scan_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.ABSENT)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
 
     class Meta:
-        ordering = ["-date", "-time", "student__name"]
+        ordering = ["-date", "-last_scan_at", "-time", "student__name"]
         constraints = [
             models.UniqueConstraint(fields=["student", "date"], name="unique_student_attendance_per_day"),
         ]
@@ -66,6 +76,29 @@ class Attendance(models.Model):
             models.Index(fields=["date", "status"], name="attendance_date_status_idx"),
             models.Index(fields=["student", "date"], name="attendance_student_date_idx"),
         ]
+
+    @property
+    def duration_seconds(self) -> int | None:
+        """Return total seconds spent between entry time and exit time, or None if incomplete."""
+        if not self.time or not self.exit_time:
+            return None
+        entry_dt = datetime.combine(self.date, self.time)
+        exit_dt = datetime.combine(self.date, self.exit_time)
+        return max(int((exit_dt - entry_dt).total_seconds()), 0)
+
+    @property
+    def total_time_spent(self) -> str:
+        """Return a human-readable duration string for completed or pending attendance."""
+        seconds = self.duration_seconds
+        if seconds is None:
+            return "In progress" if self.status == self.Status.PENDING else "—"
+        hours, remainder = divmod(seconds, 3600)
+        minutes, secs = divmod(remainder, 60)
+        if hours > 0:
+            return f"{hours}h {minutes}m"
+        if minutes > 0:
+            return f"{minutes}m {secs}s"
+        return f"{secs}s"
 
     def __str__(self) -> str:
         return f"{self.student.roll_number} — {self.status} — {self.date:%Y-%m-%d}"

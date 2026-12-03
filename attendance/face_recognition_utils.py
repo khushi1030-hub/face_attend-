@@ -134,9 +134,12 @@ def compare_faces(known_encodings: list[list[float]], candidate: np.ndarray, tol
     return None, best_distance
 
 
-def recognize_face(image: bytes | BinaryIO | np.ndarray, students) -> tuple[object | None, float | None]:
-    """Encode one face and compare it against each registered student's stored encoding."""
-    candidate = generate_face_encoding(image)
+def find_matching_student(
+    candidate: np.ndarray,
+    students,
+    tolerance: float | None = None,
+) -> tuple[object | None, float | None]:
+    """Compare a 128-d face vector against stored student vectors and return the closest match."""
     known_encodings: list[list[float]] = []
     known_students = []
     for student in students:
@@ -150,7 +153,13 @@ def recognize_face(image: bytes | BinaryIO | np.ndarray, students) -> tuple[obje
             continue
         known_encodings.append(vector.tolist())
         known_students.append(student)
-    index, distance = compare_faces(known_encodings, candidate)
+    index, distance = compare_faces(known_encodings, candidate, tolerance=tolerance)
     if index is None:
         return None, distance
     return known_students[index], distance
+
+
+def recognize_face(image: bytes | BinaryIO | np.ndarray, students) -> tuple[object | None, float | None]:
+    """Encode one face and compare it against each registered student's stored encoding."""
+    candidate = generate_face_encoding(image)
+    return find_matching_student(candidate, students)

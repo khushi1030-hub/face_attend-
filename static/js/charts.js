@@ -48,9 +48,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const ctx = distribution.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
     distribution.width = 190 * dpr; distribution.height = 190 * dpr; ctx.scale(dpr, dpr);
-    const present = Number(data.today_present || 0), absent = Number(data.today_absent || 0), total = present + absent;
+    const present = Number(data.today_present || 0);
+    const pending = Number(data.today_pending || 0);
+    const absent = Number(data.today_absent || 0);
+    const total = present + pending + absent;
     const center = 95, radius = 71;
     ctx.lineWidth = 16; ctx.lineCap = 'round'; ctx.beginPath(); ctx.strokeStyle = 'rgba(157,188,218,.10)'; ctx.arc(center, center, radius, 0, Math.PI * 2); ctx.stroke();
-    if (total) { const angle = Math.PI * 2 * present / total; ctx.beginPath(); ctx.strokeStyle = teal; ctx.arc(center, center, radius, -Math.PI / 2, -Math.PI / 2 + angle); ctx.stroke(); }
+    if (total) {
+      let startAngle = -Math.PI / 2;
+      if (present > 0) {
+        const angle = Math.PI * 2 * present / total;
+        ctx.beginPath(); ctx.strokeStyle = teal; ctx.arc(center, center, radius, startAngle, startAngle + angle); ctx.stroke();
+        startAngle += angle;
+      }
+      if (pending > 0) {
+        const angle = Math.PI * 2 * pending / total;
+        ctx.beginPath(); ctx.strokeStyle = '#f5b86f'; ctx.arc(center, center, radius, startAngle, startAngle + angle); ctx.stroke();
+      }
+    }
   }
 });

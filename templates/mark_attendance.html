@@ -3,28 +3,33 @@
 {% block title %}Mark Attendance · Campus AI Attendance{% endblock %}
 {% block page_heading %}Mark Attendance{% endblock %}
 {% block content %}
-<section class="page-heading-row"><div><div class="eyebrow">LIVE RECOGNITION · {{ today_session.date|date:"l, d F Y" }}</div><h1>Mark attendance</h1><p class="muted">Today's session is open. Scan students to mark Check-In (Present) or switch to Exit mode to scan departing students (Left Early).</p></div><a class="button button-ghost" href="{% url 'attendance-records' %}">View records ↗</a></section>
+<section class="page-heading-row"><div><div class="eyebrow">LIVE RECOGNITION · {{ today_session.date|date:"l, d F Y" }}</div><h1>Mark attendance</h1><p class="muted">First scan records Entry Time (Pending). Next scan after {{ cooldown_seconds }}s cooldown records Exit Time and computes final status (min {{ min_attendance_minutes }} min).</p></div><div class="heading-actions">{% if not today_session.is_finalized %}<form method="post" action="{% url 'finalize-session' %}" onsubmit="return confirm('Finalize today\'s session? Remaining Pending students will be marked Absent.');" class="inline-action-form">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}"><button class="button button-secondary" type="submit">✓ Finalize session</button></form>{% endif %}<a class="button button-ghost" href="{% url 'attendance-records' %}">View records ↗</a></div></section>
+{% if today_session.is_finalized %}<div class="notice notice-info"><span class="notice-icon">!</span><div><strong>Today's session is finalized</strong><p>Attendance for {{ today_session.date|date:"d M Y" }} has been finalized and is locked against new scans.</p></div></div>{% endif %}
 <div class="attendance-layout">
   <section class="panel camera-panel">
     <div class="panel-heading">
       <div>
-        <div class="eyebrow" id="camera-eyebrow">LIVE CAMERA · CHECK-IN MODE</div>
+        <div class="eyebrow" id="camera-eyebrow">LIVE CAMERA · AUTO ENTRY / EXIT</div>
         <h2 id="camera-heading">Position one student</h2>
-        <p class="muted" id="camera-subtitle">Look directly at the camera to mark Present.</p>
+        <p class="muted" id="camera-subtitle">First recognition logs Entry (Pending). Re-recognition after exit logs Exit &amp; final status.</p>
       </div>
       <span class="camera-active-pill off" id="camera-state"><i></i> CAMERA OFF</span>
     </div>
 
     <!-- Scan Mode Selector -->
-    <input type="hidden" id="current-scan-mode" value="entry">
+    <input type="hidden" id="current-scan-mode" value="auto">
     <div class="scan-mode-tabs" role="tablist">
-      <button type="button" class="mode-tab active" id="mode-entry-btn" data-mode="entry" onclick="switchScanMode('entry')">
+      <button type="button" class="mode-tab active" id="mode-auto-btn" data-mode="auto" onclick="switchScanMode('auto')">
+        <span class="mode-dot teal-dot"></span>
+        <span>Auto (Entry → Exit)</span>
+      </button>
+      <button type="button" class="mode-tab" id="mode-entry-btn" data-mode="entry" onclick="switchScanMode('entry')">
         <span class="mode-dot green-dot"></span>
-        <span>Check-In (Present)</span>
+        <span>Entry Only</span>
       </button>
       <button type="button" class="mode-tab" id="mode-exit-btn" data-mode="exit" onclick="switchScanMode('exit')">
-        <span class="mode-dot red-dot"></span>
-        <span>Exit Scan (Left Early)</span>
+        <span class="mode-dot amber-dot"></span>
+        <span>Exit Only</span>
       </button>
     </div>
 
@@ -36,14 +41,14 @@
         <strong>Camera is ready to start</strong>
         <small>Your browser will request camera permission</small>
       </div>
-      <div class="video-corner-label" id="video-corner-label">AI VISION · CHECK-IN</div>
+      <div class="video-corner-label" id="video-corner-label">AI VISION · AUTO ENTRY / EXIT</div>
     </div>
-    <div class="scan-controls"><button type="button" class="button button-primary" id="camera-start"><span class="button-icon">◎</span> Start camera</button><button type="button" class="button button-secondary hidden" id="camera-stop">Stop camera</button><div class="scan-frequency"><i></i> One scan every 3 seconds</div></div>
+    <div class="scan-controls"><button type="button" class="button button-primary" id="camera-start"><span class="button-icon">◎</span> Start camera</button><button type="button" class="button button-secondary hidden" id="camera-stop">Stop camera</button><div class="scan-frequency"><i></i> Scan every 3s · {{ cooldown_seconds }}s cooldown</div></div>
     <div class="recognition-status status-idle" id="recognition-status" aria-live="polite"><span class="status-indicator"></span><div><strong>Camera paused</strong><p>Start the camera to begin scanning.</p></div></div>
   </section>
   <aside class="attendance-aside">
-    <section class="panel today-session-card"><div class="session-overline"><span>SESSION OPEN</span><span class="session-status-dot"></span></div><h2>{{ today_session.date|date:"d" }}</h2><p>{{ today_session.date|date:"F Y" }}</p><div class="session-divider"></div><div class="session-details"><span>Registered students</span><strong>{{ student_count }}</strong></div><div class="session-details"><span>Check-In marks</span><strong id="scan-count">0</strong></div><div class="session-details"><span>Exit / Left marks</span><strong id="exit-scan-count">0</strong></div></section>
-    <section class="panel instruction-card"><div class="panel-heading"><div><div class="eyebrow">HOW IT WORKS</div><h2>Dual scan modes</h2></div></div><ol class="workflow-list"><li><span>01</span><div><strong>Check-In Mode (Entry)</strong><p>Face match marks the student Present with check-in timestamp.</p></div></li><li><span>02</span><div><strong>Exit Scan Mode (Left Early)</strong><p>Switch to Exit mode. Scanning a student revokes their attendance and marks them Absent.</p></div></li><li><span>03</span><div><strong>Real-Time Database Sync</strong><p>Both modes update SQLite and the dashboard immediately.</p></div></li></ol></section>
+    <section class="panel today-session-card"><div class="session-overline"><span>{% if today_session.is_finalized %}SESSION FINALIZED{% else %}SESSION OPEN{% endif %}</span><span class="session-status-dot"></span></div><h2>{{ today_session.date|date:"d" }}</h2><p>{{ today_session.date|date:"F Y" }}</p><div class="session-divider"></div><div class="session-details"><span>Registered students</span><strong>{{ student_count }}</strong></div><div class="session-details"><span>Entry marks (Pending)</span><strong id="scan-count">0</strong></div><div class="session-details"><span>Exit marks (Completed)</span><strong id="exit-scan-count">0</strong></div></section>
+    <section class="panel instruction-card"><div class="panel-heading"><div><div class="eyebrow">HOW IT WORKS</div><h2>Entry → Pending → Exit</h2></div></div><ol class="workflow-list"><li><span>01</span><div><strong>Entry Scan (Pending)</strong><p>First face match records Entry Time and sets status to Pending.</p></div></li><li><span>02</span><div><strong>Exit Scan (Final Status)</strong><p>Re-scan after {{ cooldown_seconds }}s cooldown records Exit Time and computes Present/Absent.</p></div></li><li><span>03</span><div><strong>Duplicate Protection</strong><p>Cooldown and re-detection checks prevent accidental double scans.</p></div></li></ol></section>
     <div class="privacy-note"><span>◆</span><p><strong>Privacy note</strong><br>Face comparison runs on the server. Camera frames are processed for matching and are not added to student records.</p></div>
   </aside>
 </div>
@@ -55,6 +60,7 @@ window.switchScanMode = function(mode) {
   const hiddenInput = document.getElementById('current-scan-mode');
   if (hiddenInput) hiddenInput.value = mode;
 
+  const modeAutoBtn = document.getElementById('mode-auto-btn');
   const modeEntryBtn = document.getElementById('mode-entry-btn');
   const modeExitBtn = document.getElementById('mode-exit-btn');
   const cornerLabel = document.getElementById('video-corner-label');
@@ -64,35 +70,48 @@ window.switchScanMode = function(mode) {
   const faceGuide = document.getElementById('face-guide');
   const status = document.getElementById('recognition-status');
 
+  [modeAutoBtn, modeEntryBtn, modeExitBtn].forEach((btn) => btn?.classList.remove('active'));
   if (mode === 'exit') {
     modeExitBtn?.classList.add('active');
-    modeEntryBtn?.classList.remove('active');
     if (cornerLabel) {
-      cornerLabel.textContent = 'AI VISION · EXIT / LEFT SCANNER';
+      cornerLabel.textContent = 'AI VISION · EXIT ONLY';
       cornerLabel.classList.add('exit-label');
     }
-    if (eyebrow) eyebrow.textContent = 'LIVE CAMERA · EXIT / LEFT SCANNER';
+    if (eyebrow) eyebrow.textContent = 'LIVE CAMERA · EXIT ONLY MODE';
     if (heading) heading.textContent = 'Scan departing student';
-    if (subtitle) subtitle.textContent = 'Scanning a departing student will revoke attendance and mark them Absent.';
+    if (subtitle) subtitle.textContent = 'Records Exit Time for students with an open Pending entry.';
     faceGuide?.classList.add('exit-mode');
     if (status && !status.textContent.includes('✓') && !status.textContent.includes('✕')) {
       status.className = 'recognition-status status-warning';
-      status.innerHTML = '<span class="status-indicator"></span><div><strong>Exit Scanner Active</strong><p>Position departing student in front of camera to mark Left Early.</p></div>';
+      status.innerHTML = '<span class="status-indicator"></span><div><strong>Exit Mode Active</strong><p>Position departing student in front of camera to record Exit Time.</p></div>';
     }
-  } else {
+  } else if (mode === 'entry') {
     modeEntryBtn?.classList.add('active');
-    modeExitBtn?.classList.remove('active');
     if (cornerLabel) {
-      cornerLabel.textContent = 'AI VISION · CHECK-IN';
+      cornerLabel.textContent = 'AI VISION · ENTRY ONLY';
       cornerLabel.classList.remove('exit-label');
     }
-    if (eyebrow) eyebrow.textContent = 'LIVE CAMERA · CHECK-IN MODE';
+    if (eyebrow) eyebrow.textContent = 'LIVE CAMERA · ENTRY ONLY MODE';
     if (heading) heading.textContent = 'Position one student';
-    if (subtitle) subtitle.textContent = 'Look directly at the camera to mark Present.';
+    if (subtitle) subtitle.textContent = 'Records Entry Time and sets status to Pending until exit.';
     faceGuide?.classList.remove('exit-mode');
     if (status && !status.textContent.includes('✓') && !status.textContent.includes('✕')) {
       status.className = 'recognition-status status-idle';
-      status.innerHTML = '<span class="status-indicator"></span><div><strong>Check-In Active</strong><p>Position student in front of camera to mark Present.</p></div>';
+      status.innerHTML = '<span class="status-indicator"></span><div><strong>Entry Mode Active</strong><p>Position student in front of camera to record Entry Time (Pending).</p></div>';
+    }
+  } else {
+    modeAutoBtn?.classList.add('active');
+    if (cornerLabel) {
+      cornerLabel.textContent = 'AI VISION · AUTO ENTRY / EXIT';
+      cornerLabel.classList.remove('exit-label');
+    }
+    if (eyebrow) eyebrow.textContent = 'LIVE CAMERA · AUTO ENTRY / EXIT';
+    if (heading) heading.textContent = 'Position one student';
+    if (subtitle) subtitle.textContent = 'First recognition logs Entry (Pending). Re-recognition after exit logs Exit & final status.';
+    faceGuide?.classList.remove('exit-mode');
+    if (status && !status.textContent.includes('✓') && !status.textContent.includes('✕')) {
+      status.className = 'recognition-status status-idle';
+      status.innerHTML = '<span class="status-indicator"></span><div><strong>Auto Mode Active</strong><p>First scan records Entry (Pending); re-scan records Exit &amp; final status.</p></div>';
     }
   }
 };

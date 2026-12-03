@@ -13,13 +13,13 @@ class StudentAdmin(admin.ModelAdmin):
 
 @admin.register(AttendanceSession)
 class AttendanceSessionAdmin(admin.ModelAdmin):
-    list_display = ("date", "opened_by", "created_at")
-    readonly_fields = ("date", "opened_by", "created_at")
+    list_display = ("date", "opened_by", "finalized_at", "created_at")
+    readonly_fields = ("date", "opened_by", "finalized_at", "created_at")
 
 
 @admin.register(Attendance)
 class AttendanceAdmin(admin.ModelAdmin):
-    list_display = ("student", "date", "time", "status")
+    list_display = ("student", "date", "time", "exit_time", "status")
     list_filter = ("date", "status")
     search_fields = ("student__name", "student__roll_number")
-    readonly_fields = ("student", "session", "date", "time", "status", "created_at")
+    readonly_fields = ("student", "session", "date", "time", "exit_time", "last_scan_at", "status", "created_at")

@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.test import Client, TestCase
 from django.test import override_settings
 from django.urls import reverse
@@ -210,6 +210,89 @@ class StudentManagementTests(StaffTestCase):
         self.assertContains(response, "between 1 and 12")
         self.assertFalse(Student.objects.filter(roll_number="23CSE401").exists())
 
+    @patch("attendance.face_recognition_utils.detect_face", return_value=[(10, 100, 100, 10), (20, 180, 120, 90)])
+    def test_multiple_faces_image_is_rejected_during_registration(self, _boxes):
+        response = self.client.post(reverse("student-create"), {
+            "name": "Group Photo", "roll_number": "23CSE403", "branch": "CSE",
+            "semester": 3, "email": "group@college.edu", "profile_image": make_uploaded_image(),
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Multiple faces detected")
+        self.assertFalse(Student.objects.filter(roll_number="23CSE403").exists())
+
+    @patch("attendance.views.generate_face_encoding")
+    def test_duplicate_face_same_and_different_photo_are_rejected(self, mock_encode):
+        base_vector = np.zeros(128, dtype=np.float64)
+        existing = self.make_student(name="Aisha Mehta", roll="23CSE101", encoding=base_vector.tolist())
+
+        # 1. Same person, same photograph (distance = 0.0)
+        mock_encode.return_value = base_vector.copy()
+        same_resp = self.client.post(reverse("student-create"), {
+            "name": "Aisha Clone", "roll_number": "23CSE901", "branch": "CSE",
+            "semester": 5, "email": "clone1@college.edu", "profile_image": make_uploaded_image("photo_a.jpg"),
+        })
+        self.assertEqual(same_resp.status_code, 200)
+        self.assertContains(same_resp, "You are already registered! Your face is already associated with an existing account")
+        self.assertContains(same_resp, "Aisha Mehta")
+        self.assertContains(same_resp, "23CSE101")
+        self.assertEqual(Student.objects.count(), 1)
+
+        # 2. Same person, different photo / lighting / angle (distance ~0.34 <= 0.48)
+        lighting_shifted_vector = np.full(128, 0.03, dtype=np.float64)  # L2 norm = sqrt(128 * 0.0009) ~= 0.339
+        mock_encode.return_value = lighting_shifted_vector
+        diff_photo_resp = self.client.post(reverse("student-create"), {
+            "name": "Aisha Second Account", "roll_number": "23CSE902", "branch": "ECE",
+            "semester": 2, "email": "clone2@college.edu",
+            "webcam_image": image_data_url(make_image_bytes(color=(180, 190, 200))),
+        })
+        self.assertEqual(diff_photo_resp.status_code, 200)
+        self.assertContains(diff_photo_resp, "You are already registered! Your face is already associated with an existing account")
+        self.assertContains(diff_photo_resp, "23CSE101")
+        self.assertEqual(Student.objects.count(), 1)
+
+        # Original student record remains unchanged
+        existing.refresh_from_db()
+        self.assertEqual(existing.name, "Aisha Mehta")
+        self.assertEqual(existing.roll_number, "23CSE101")
+        self.assertEqual(json.loads(existing.face_encoding), base_vector.tolist())
+
+    @patch("attendance.views.generate_face_encoding")
+    def test_different_person_registration_is_allowed(self, mock_encode):
+        self.make_student(name="Aisha Mehta", roll="23CSE101", encoding=[0.0] * 128)
+        mock_encode.return_value = np.ones(128, dtype=np.float64)
+        response = self.client.post(reverse("student-create"), {
+            "name": "Rohan Kapoor", "roll_number": "23CSE102", "branch": "CSE",
+            "semester": 5, "email": "rohan@college.edu", "profile_image": make_uploaded_image("rohan.jpg"),
+        })
+        created = Student.objects.get(roll_number="23CSE102")
+        self.assertRedirects(response, reverse("student-detail", args=[created.pk]))
+        self.assertEqual(Student.objects.count(), 2)
+
+    @patch("attendance.views.generate_face_encoding")
+    def test_student_edit_allows_same_person_but_blocks_other_registered_face(self, mock_encode):
+        aisha = self.make_student(name="Aisha Mehta", roll="23CSE101", encoding=[0.0] * 128)
+        rohan = self.make_student(name="Rohan Kapoor", roll="23CSE102", encoding=[1.0] * 128)
+
+        # Editing Aisha with another photo of Aisha succeeds
+        mock_encode.return_value = np.full(128, 0.02, dtype=np.float64)
+        ok_resp = self.client.post(reverse("student-edit", args=[aisha.pk]), {
+            "name": "Aisha Mehta", "roll_number": aisha.roll_number, "branch": aisha.branch,
+            "semester": 6, "email": aisha.email, "profile_image": make_uploaded_image("aisha_new.jpg"),
+        })
+        self.assertRedirects(ok_resp, reverse("student-detail", args=[aisha.pk]))
+
+        # Editing Aisha with Rohan's face is blocked
+        mock_encode.return_value = np.ones(128, dtype=np.float64)
+        blocked_resp = self.client.post(reverse("student-edit", args=[aisha.pk]), {
+            "name": "Aisha Mehta", "roll_number": aisha.roll_number, "branch": aisha.branch,
+            "semester": 6, "email": aisha.email, "profile_image": make_uploaded_image("rohan.jpg"),
+        })
+        self.assertEqual(blocked_resp.status_code, 200)
+        self.assertContains(blocked_resp, "You are already registered!")
+        self.assertContains(blocked_resp, rohan.roll_number)
+        aisha.refresh_from_db()
+        self.assertAlmostEqual(json.loads(aisha.face_encoding)[0], 0.02)
+
 
 class RecognitionUtilityTests(TestCase):
     def test_blank_image_returns_real_no_face_error(self):
@@ -245,7 +328,7 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertEqual(session.records.filter(status=Attendance.Status.ABSENT).count(), 2)
         self.assertSetEqual(set(session.records.values_list("student_id", flat=True)), {first.pk, second.pk})
 
-    def test_recognized_student_is_marked_once_and_repeat_is_duplicate(self):
+    def test_recognized_student_is_marked_pending_once_and_cooldown_blocks_duplicate(self):
         student = self.make_student()
         self.client.get(reverse("mark-attendance"))
         frame = json.dumps({"image": image_data_url()})
@@ -255,12 +338,29 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertEqual(first.status_code, 200)
         self.assertEqual(first.json()["recognized"], True)
         self.assertEqual(first.json()["attendance_marked"], True)
+        self.assertEqual(first.json()["action"], "entry")
+        self.assertEqual(first.json()["status"], Attendance.Status.PENDING)
         self.assertEqual(first.json()["student_name"], student.name)
-        self.assertEqual(set(first.json()), {"recognized", "action", "attendance_marked", "student_name", "roll_number", "message", "date", "time"})
+        self.assertEqual(
+            set(first.json()),
+            {
+                "recognized", "action", "attendance_marked", "status",
+                "student_name", "roll_number", "message", "date", "time",
+                "entry_time", "exit_time", "total_time_spent", "cooldown_remaining",
+            },
+        )
         self.assertEqual(first.json()["date"], timezone.localdate().isoformat())
         self.assertTrue(first.json()["time"])
+        self.assertTrue(first.json()["entry_time"])
+        self.assertEqual(first.json()["exit_time"], "")
+
+        # Immediate repeat recognition within cooldown does not trigger exit or duplicate entry
         self.assertEqual(second.json()["attendance_marked"], False)
-        self.assertEqual(second.json()["message"], "Attendance already marked today.")
+        self.assertEqual(second.json()["action"], "cooldown")
+        self.assertEqual(second.json()["status"], Attendance.Status.PENDING)
+        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        self.assertEqual(record.status, Attendance.Status.PENDING)
+        self.assertIsNone(record.exit_time)
         self.assertEqual(Attendance.objects.filter(student=student, date=timezone.localdate()).count(), 1)
 
     def test_unknown_face_creates_no_attendance(self):
@@ -371,7 +471,7 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertContains(filtered, one.roll_number)
         exported = self.client.get(reverse("attendance-export"), {"student": one.pk})
         rows = list(csv.reader(io.StringIO(exported.content.decode("utf-8-sig"))))
-        self.assertEqual(rows[0], ["Student Name", "Roll Number", "Branch", "Date", "Time", "Status"])
+        self.assertEqual(rows[0], ["Student Name", "Roll Number", "Branch", "Date", "Entry Time", "Exit Time", "Total Time Spent", "Status"])
         self.assertEqual(rows[1][0], one.name)
         self.assertEqual(rows[1][1], one.roll_number)
         self.assertEqual(rows[1][-1], Attendance.Status.PRESENT)
@@ -416,29 +516,120 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertEqual(record.status, Attendance.Status.PRESENT)
         self.assertIsNotNone(record.time)
 
-    def test_recognized_student_exit_scan_marks_absent(self):
+    def test_auto_entry_pending_then_exit_present_and_reentry_policy(self):
         student = self.make_student(name="Samir Khan", roll="23CSE109")
         self.client.get(reverse("mark-attendance"))
-        frame_entry = json.dumps({"image": image_data_url(), "mode": "entry"})
-        frame_exit = json.dumps({"image": image_data_url(), "mode": "exit"})
+        frame_auto = json.dumps({"image": image_data_url()})
+
+        t0 = timezone.now() - timedelta(minutes=45)
+        t1 = t0 + timedelta(minutes=45)
 
         with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
-            # 1. Entry scan -> marks Present
-            entry_resp = self.client.post(reverse("recognize-attendance"), data=frame_entry, content_type="application/json")
+            # 1. Student enters -> Entry Time saved -> Pending
+            with patch("django.utils.timezone.now", return_value=t0):
+                entry_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
             self.assertEqual(entry_resp.json()["attendance_marked"], True)
+            self.assertEqual(entry_resp.json()["action"], "entry")
+            self.assertEqual(entry_resp.json()["status"], Attendance.Status.PENDING)
             record = Attendance.objects.get(student=student, date=timezone.localdate())
-            self.assertEqual(record.status, Attendance.Status.PRESENT)
+            self.assertEqual(record.status, Attendance.Status.PENDING)
+            self.assertIsNotNone(record.time)
+            self.assertIsNone(record.exit_time)
 
-            # 2. Exit scan -> marks Left Early / Absent
-            exit_resp = self.client.post(reverse("recognize-attendance"), data=frame_exit, content_type="application/json")
+            # 2. Student remains inside -> dashboard shows Pending (not Absent)
+            dash = self.client.get(reverse("dashboard"))
+            self.assertEqual(dash.context["pending_today"], 1)
+            self.assertEqual(dash.context["present_today"], 0)
+            self.assertEqual(dash.context["absent_today"], 0)
+            self.assertContains(dash, "In progress")
+
+            # Continuous camera presence with hold_roll does not trigger premature exit even after cooldown
+            with patch("django.utils.timezone.now", return_value=t1):
+                held_resp = self.client.post(
+                    reverse("recognize-attendance"),
+                    data=json.dumps({"image": image_data_url(), "hold_roll": student.roll_number}),
+                    content_type="application/json",
+                )
+            self.assertEqual(held_resp.json()["attendance_marked"], False)
+            self.assertEqual(held_resp.json()["action"], "still_present")
+            record.refresh_from_db()
+            self.assertEqual(record.status, Attendance.Status.PENDING)
+
+            # 3. Student re-detected after stepping away & cooldown -> Exit Time saved -> Present
+            with patch("django.utils.timezone.now", return_value=t1), override_settings(MIN_ATTENDANCE_MINUTES=30):
+                exit_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
             self.assertEqual(exit_resp.json()["attendance_marked"], True)
             self.assertEqual(exit_resp.json()["action"], "exit")
-            self.assertIn("Left Early", exit_resp.json()["message"])
+            self.assertEqual(exit_resp.json()["status"], Attendance.Status.PRESENT)
+            self.assertTrue(exit_resp.json()["entry_time"])
+            self.assertTrue(exit_resp.json()["exit_time"])
+            self.assertIn("45m", exit_resp.json()["total_time_spent"])
             record.refresh_from_db()
-            self.assertEqual(record.status, Attendance.Status.ABSENT)
-            self.assertIsNone(record.time)
+            self.assertEqual(record.status, Attendance.Status.PRESENT)
+            self.assertIsNotNone(record.time)
+            self.assertIsNotNone(record.exit_time)
 
-            # 3. Repeat Exit scan on already Absent student
-            repeat_exit = self.client.post(reverse("recognize-attendance"), data=frame_exit, content_type="application/json")
-            self.assertEqual(repeat_exit.json()["attendance_marked"], False)
-            self.assertIn("already marked Absent", repeat_exit.json()["message"])
+            # 4. Student scans again after completing session -> single record per day preserved
+            with patch("django.utils.timezone.now", return_value=t1 + timedelta(minutes=5)):
+                again_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
+            self.assertEqual(again_resp.json()["attendance_marked"], False)
+            self.assertEqual(again_resp.json()["action"], "completed")
+            self.assertEqual(Attendance.objects.filter(student=student, date=timezone.localdate()).count(), 1)
+
+    def test_exit_below_minimum_duration_marks_absent(self):
+        student = self.make_student(name="Neha Verma", roll="23CSE112")
+        self.client.get(reverse("mark-attendance"))
+        frame_auto = json.dumps({"image": image_data_url()})
+
+        t0 = timezone.now() - timedelta(minutes=10)
+        t1 = t0 + timedelta(minutes=5)
+
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
+            with patch("django.utils.timezone.now", return_value=t0):
+                self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
+            with patch("django.utils.timezone.now", return_value=t1), override_settings(MIN_ATTENDANCE_MINUTES=30):
+                exit_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
+
+        self.assertEqual(exit_resp.json()["attendance_marked"], True)
+        self.assertEqual(exit_resp.json()["action"], "exit")
+        self.assertEqual(exit_resp.json()["status"], Attendance.Status.ABSENT)
+        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        self.assertEqual(record.status, Attendance.Status.ABSENT)
+        self.assertIsNotNone(record.time)
+        self.assertIsNotNone(record.exit_time)
+
+    def test_finalize_session_marks_pending_students_absent_and_blocks_new_scans(self):
+        student = self.make_student(name="Karan Mehta", roll="23CSE115")
+        self.client.get(reverse("mark-attendance"))
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
+            self.client.post(reverse("recognize-attendance"), data=json.dumps({"image": image_data_url()}), content_type="application/json")
+        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        self.assertEqual(record.status, Attendance.Status.PENDING)
+
+        resp = self.client.post(reverse("finalize-session"), {"next": reverse("dashboard")})
+        self.assertRedirects(resp, reverse("dashboard"))
+        record.refresh_from_db()
+        self.assertEqual(record.status, Attendance.Status.ABSENT)
+
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
+            locked = self.client.post(reverse("recognize-attendance"), data=json.dumps({"image": image_data_url()}), content_type="application/json")
+        self.assertEqual(locked.status_code, 409)
+        self.assertIn("finalized", locked.json()["message"])
+
+    def test_database_error_returns_500_without_corrupting_attendance(self):
+        student = self.make_student(name="Pooja Rao", roll="23CSE118")
+        self.client.get(reverse("mark-attendance"))
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)), patch(
+            "attendance.views._apply_attendance_scan", side_effect=DatabaseError("Simulated DB failure")
+        ):
+            response = self.client.post(
+                reverse("recognize-attendance"),
+                data=json.dumps({"image": image_data_url()}),
+                content_type="application/json",
+            )
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["attendance_marked"], False)
+        self.assertIn("database error", response.json()["message"].lower())
+        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        self.assertEqual(record.status, Attendance.Status.ABSENT)
+        self.assertIsNone(record.time)

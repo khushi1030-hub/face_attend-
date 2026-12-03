@@ -19,6 +19,7 @@ urlpatterns = [
     path("attendance/recognize/", views.recognize_attendance, name="recognize-attendance"),
     path("attendance/records/", views.attendance_records, name="attendance-records"),
     path("attendance/<int:pk>/toggle/", views.attendance_toggle_status, name="attendance-toggle"),
+    path("attendance/finalize/", views.finalize_session, name="finalize-session"),
     path("attendance/export.csv/", views.attendance_export, name="attendance-export"),
     path("settings/", views.settings_view, name="settings"),
     path("manus-routes.json", views.route_manifest, name="route-manifest"),
