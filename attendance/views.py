@@ -2,8 +2,10 @@
 import csv
 import json
 import logging
+import math
 import mimetypes
 import uuid
+from collections import defaultdict
 from datetime import date, datetime
 
 from django.contrib import messages
@@ -13,6 +15,7 @@ from django.contrib.admin.views.decorators import staff_member_required
 from django.contrib.auth import login, logout, update_session_auth_hash
 from django.contrib.auth.forms import AuthenticationForm, PasswordChangeForm
 from django.core.files.base import ContentFile
+from django.core.mail import send_mail
 from django.core.paginator import Paginator
 from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Count, Q
@@ -31,8 +34,8 @@ from .face_recognition_utils import (
     generate_face_encoding,
     recognize_face,
 )
-from .forms import StudentForm
-from .models import Attendance, AttendanceSession, Student
+from .forms import LectureScheduleForm, StudentForm, StudentPortalLoginForm
+from .models import Attendance, AttendanceSession, Lecture, Student
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,7 @@ def login_view(request):
         if not user.is_staff or not user.is_active:
             form.add_error(None, "This account does not have administrator access.")
         else:
+            request.session.pop("student_portal_id", None)
             login(request, user)
             next_url = request.GET.get("next", "")
             if not url_has_allowed_host_and_scheme(next_url, {request.get_host()}, require_https=request.is_secure()):
@@ -72,45 +76,99 @@ def _today() -> date:
     return timezone.localdate()
 
 
+def _resolve_active_lecture(lecture_id=None) -> Lecture:
+    """Resolve the requested lecture or automatically choose the active/first lecture for the current time."""
+    lectures = list(Lecture.ensure_defaults().order_by("lecture_number"))
+    if lecture_id is not None and str(lecture_id).isdigit():
+        for lecture in lectures:
+            if lecture.pk == int(lecture_id):
+                return lecture
+    now_time = timezone.localtime().time()
+    active_lectures = [lec for lec in lectures if lec.is_active]
+    for lec in active_lectures:
+        if lec.entry_start_time <= now_time <= lec.end_time:
+            return lec
+    for lec in active_lectures:
+        if now_time < lec.entry_start_time:
+            return lec
+    return active_lectures[0] if active_lectures else lectures[0]
+
+
 def _create_absent_rows(session: AttendanceSession) -> None:
     """Initialize every student enrolled by this session date as absent, idempotently."""
     students = Student.objects.filter(created_at__date__lte=session.date).only("id").iterator(chunk_size=500)
     pending = [
-        Attendance(student_id=student.id, session=session, date=session.date, status=Attendance.Status.ABSENT)
+        Attendance(
+            student_id=student.id,
+            session=session,
+            lecture=session.lecture,
+            date=session.date,
+            status=Attendance.Status.ABSENT,
+        )
         for student in students
     ]
     if pending:
         Attendance.objects.bulk_create(pending, ignore_conflicts=True, batch_size=500)
 
 
-def _open_today_session(user) -> AttendanceSession:
-    """Open one class session for today and create its initial absent attendance rows."""
+def _open_today_session(user, lecture: Lecture | None = None) -> AttendanceSession:
+    """Open one lecture session for today and create its initial absent attendance rows."""
     today = _today()
+    target_lecture = lecture or _resolve_active_lecture()
     try:
         with transaction.atomic():
             session, _created = AttendanceSession.objects.get_or_create(
                 date=today,
+                lecture=target_lecture,
                 defaults={"opened_by": user if getattr(user, "is_authenticated", False) else None},
             )
             _create_absent_rows(session)
             return session
     except IntegrityError:
-        # Another request may have opened the same day between the read and insert.
-        session = AttendanceSession.objects.get(date=today)
+        # Another request may have opened the same lecture/day between the read and insert.
+        session = AttendanceSession.objects.get(date=today, lecture=target_lecture)
         _create_absent_rows(session)
         return session
 
 
 def _add_student_to_open_session(student: Student) -> None:
-    """A student registered after today's page was opened still belongs in today's roll call."""
+    """A student registered after today's sessions opened still belongs in today's roll calls."""
     today = _today()
-    session = AttendanceSession.objects.filter(date=today).first()
-    if session:
+    for session in AttendanceSession.objects.filter(date=today).select_related("lecture"):
         Attendance.objects.get_or_create(
             student=student,
             date=today,
+            lecture=session.lecture,
             defaults={"session": session, "status": Attendance.Status.ABSENT},
         )
+
+
+def _send_entry_notification(student: Student, lecture: Lecture, record: Attendance) -> bool:
+    """Send an entry confirmation email to the student's registered email address."""
+    if not student.email:
+        return False
+    entry_label = _format_record_time(record.date, record.time)
+    start_label = _format_record_time(record.date, lecture.start_time)
+    end_label = _format_record_time(record.date, lecture.end_time)
+    subject = f"Class Entry Notification · {lecture.name}"
+    body = (
+        f"Hello {student.name} ({student.roll_number}),\n\n"
+        f"You have entered the class.\n\n"
+        f"Lecture: {lecture.name} ({start_label} – {end_label})\n"
+        f"Date: {record.date:%d %b %Y}\n"
+        f"Entry Time: {entry_label}\n"
+        f"Current Status: {record.status}\n\n"
+        "Please scan again at the end of the lecture to record your exit time and complete attendance.\n"
+    )
+    try:
+        sent = send_mail(subject, body, settings.DEFAULT_FROM_EMAIL, [student.email], fail_silently=False)
+        if sent:
+            record.entry_notified_at = timezone.now()
+            record.save(update_fields=["entry_notified_at"])
+        return bool(sent)
+    except Exception:
+        logger.exception("Failed to send entry email notification to %s", student.email)
+        return False
 
 
 def _store_student(form: StudentForm) -> tuple[Student | None, str | None]:
@@ -185,7 +243,14 @@ def _store_student(form: StudentForm) -> tuple[Student | None, str | None]:
 def dashboard(request):
     today = _today()
     total_students = Student.objects.count()
-    session = AttendanceSession.objects.filter(date=today).first()
+    lectures = list(Lecture.ensure_defaults().order_by("lecture_number"))
+    selected_lecture = _resolve_active_lecture(request.GET.get("lecture"))
+    session = AttendanceSession.objects.filter(date=today, lecture=selected_lecture).select_related("lecture").first()
+    if session is None:
+        session = AttendanceSession.objects.filter(date=today).select_related("lecture").first()
+        if session and session.lecture:
+            selected_lecture = session.lecture
+
     present_today = pending_today = absent_today = 0
     if session:
         present_today = Attendance.objects.filter(session=session, status=Attendance.Status.PRESENT).count()
@@ -193,19 +258,26 @@ def dashboard(request):
         absent_today = Attendance.objects.filter(session=session, status=Attendance.Status.ABSENT).count()
     attendance_percentage = round((present_today / total_students) * 100) if total_students else 0
 
-    recent_attendance = Attendance.objects.select_related("student", "session").order_by(
+    recent_attendance = Attendance.objects.select_related("student", "session", "lecture").order_by(
         "-date", "-last_scan_at", "-time", "student__name"
     )[:8]
-    sessions = list(AttendanceSession.objects.filter(date__lte=today).order_by("-date")[:7])
+    sessions = list(
+        AttendanceSession.objects.filter(date__lte=today)
+        .select_related("lecture")
+        .order_by("-date", "-lecture__lecture_number")[:7]
+    )
     sessions.reverse()
-    chart_labels = [session.date.strftime("%d %b") for session in sessions]
+    chart_labels = [
+        f"{s.date:%d %b} (L{s.lecture.lecture_number})" if s.lecture else s.date.strftime("%d %b")
+        for s in sessions
+    ]
     chart_present = [
-        Attendance.objects.filter(session=session, status=Attendance.Status.PRESENT).count()
-        for session in sessions
+        Attendance.objects.filter(session=s, status=Attendance.Status.PRESENT).count()
+        for s in sessions
     ]
     chart_absent = [
-        Attendance.objects.filter(session=session, status=Attendance.Status.ABSENT).count()
-        for session in sessions
+        Attendance.objects.filter(session=s, status=Attendance.Status.ABSENT).count()
+        for s in sessions
     ]
     chart_total = [present + absent for present, absent in zip(chart_present, chart_absent)]
     chart_context = {
@@ -224,6 +296,8 @@ def dashboard(request):
         "absent_today": absent_today,
         "attendance_percentage": attendance_percentage,
         "today_session": session,
+        "lectures": lectures,
+        "selected_lecture": selected_lecture,
         "recent_attendance": recent_attendance,
         "chart_data": chart_context,
         "today": today,
@@ -322,10 +396,8 @@ def student_detail(request, pk):
     })
 
 
-@private_staff_view
-def student_photo(request, pk):
-    """Serve student photos only to staff; do not expose the media directory publicly."""
-    student = get_object_or_404(Student, pk=pk)
+def _serve_student_photo(student: Student) -> FileResponse:
+    """Open and return a private FileResponse for a student's profile photo."""
     if not student.profile_image:
         raise Http404("Photo not found")
     try:
@@ -339,10 +411,23 @@ def student_photo(request, pk):
 
 
 @private_staff_view
+def student_photo(request, pk):
+    """Serve student photos only to staff; do not expose the media directory publicly."""
+    return _serve_student_photo(get_object_or_404(Student, pk=pk))
+
+
+@private_staff_view
 def mark_attendance_page(request):
-    session = _open_today_session(request.user)
+    lectures = list(Lecture.ensure_defaults().order_by("lecture_number"))
+    selected_lecture = _resolve_active_lecture(request.GET.get("lecture"))
+    session = _open_today_session(request.user, lecture=selected_lecture)
+    now_local = timezone.localtime()
+    lecture_phase = selected_lecture.phase_for_now(session.date, now_local)
     return render(request, "mark_attendance.html", {
         "today_session": session,
+        "lectures": lectures,
+        "selected_lecture": selected_lecture,
+        "lecture_phase": lecture_phase,
         "student_count": Student.objects.count(),
         "cooldown_seconds": settings.RECOGNITION_COOLDOWN_SECONDS,
         "min_attendance_minutes": f"{settings.MIN_ATTENDANCE_MINUTES:g}",
@@ -359,22 +444,31 @@ def _format_record_time(record_date: date, value) -> str:
 def _update_record_for_scan(
     record: Attendance,
     student: Student,
+    lecture: Lecture,
     mode: str,
     hold_roll: str,
     now_dt: datetime,
     now_time,
 ) -> tuple[bool, str, str, int]:
     """
-    Apply entry/pending/exit state machine to a locked Attendance record.
+    Apply lecture-aware entry/pending/exit state machine to a locked Attendance record.
     Returns (changed, action, message, cooldown_remaining_seconds).
     """
     cooldown_seconds = max(int(getattr(settings, "RECOGNITION_COOLDOWN_SECONDS", 15)), 0)
     min_minutes = max(float(getattr(settings, "MIN_ATTENDANCE_MINUTES", 0)), 0.0)
     min_seconds = min_minutes * 60.0
 
-    # Completed session for today (entry + exit already recorded)
+    # Permanently Present after fulfilling both entry and exit
+    if record.status == Attendance.Status.PRESENT and record.time is not None and record.exit_time is not None:
+        return False, "completed", f"Attendance already permanently marked Present for {lecture.name}.", 0
+
+    # Early exit was already recorded (exited before lecture end -> status remains Pending)
+    if record.time is not None and record.exit_time is not None and record.status == Attendance.Status.PENDING:
+        return False, "completed_pending", f"Early exit already recorded for {lecture.name}. Status remains Pending.", 0
+
+    # Completed earlier as Absent (e.g. duration check failed)
     if record.time is not None and record.exit_time is not None:
-        return False, "completed", "Attendance session already completed today.", 0
+        return False, "completed", f"Attendance session already completed for {lecture.name}.", 0
 
     # Open attendance record exists (Entry recorded, Exit pending)
     if record.time is not None and record.exit_time is None:
@@ -393,25 +487,50 @@ def _update_record_for_scan(
         record.exit_time = now_time
         record.last_scan_at = now_dt
         duration_secs = record.duration_seconds or 0
-        if duration_secs >= min_seconds:
-            record.status = Attendance.Status.PRESENT
-            msg = f"Exit recorded ({record.total_time_spent}). Marked Present."
+        if now_time < lecture.end_time:
+            # Exited before scheduled lecture ending time -> remains Pending
+            record.status = Attendance.Status.PENDING
+            msg = (
+                f"Exit recorded at {_format_record_time(record.date, now_time)} before "
+                f"{lecture.name} ends ({_format_record_time(record.date, lecture.end_time)}). Status remains Pending."
+            )
         else:
-            record.status = Attendance.Status.ABSENT
-            msg = f"Exit recorded ({record.total_time_spent}). Minimum duration ({min_minutes:g}m) not met; marked Absent."
+            entered_in_window = record.time <= lecture.entry_end_time
+            if entered_in_window and duration_secs >= min_seconds:
+                record.status = Attendance.Status.PRESENT
+                msg = f"Exit recorded ({record.total_time_spent}). Attendance permanently marked Present for {lecture.name}."
+            else:
+                record.status = Attendance.Status.ABSENT
+                msg = f"Exit recorded ({record.total_time_spent}). Entry/duration criteria not fulfilled; marked Absent."
         record.save(update_fields=["status", "exit_time", "last_scan_at"])
         return True, "exit", msg, 0
 
     # No open entry record yet
     if mode == "exit":
-        return False, "no_entry", "No open entry record found for today. Scan entry first.", 0
+        return False, "no_entry", f"No open entry record found for {lecture.name}. Scan entry first.", 0
 
-    # Perform ENTRY -> status MUST remain Pending until exit
+    # Enforce configured Entry Time Window
+    if now_time < lecture.entry_start_time:
+        return (
+            False,
+            "entry_not_open",
+            f"Entry for {lecture.name} opens at {_format_record_time(record.date, lecture.entry_start_time)}.",
+            0,
+        )
+    if lecture.is_entry_expired(now_time):
+        return (
+            False,
+            "entry_closed",
+            f"Entry window for {lecture.name} closed at {_format_record_time(record.date, lecture.entry_end_time)}. Only an administrator can mark late attendance manually.",
+            0,
+        )
+
+    # Perform ENTRY within allowed window -> status MUST remain Pending until exit
     record.time = now_time
     record.status = Attendance.Status.PENDING
     record.last_scan_at = now_dt
     record.save(update_fields=["status", "time", "last_scan_at"])
-    return True, "entry", "Entry recorded. Attendance is Pending until exit.", 0
+    return True, "entry", f"Entry recorded for {lecture.name}. Attendance is Pending until exit.", 0
 
 
 def _apply_attendance_scan(
@@ -421,28 +540,30 @@ def _apply_attendance_scan(
     mode: str,
     hold_roll: str = "",
 ) -> tuple[Attendance, bool, str, str, int]:
-    """Atomically update today's attendance row for an entry or exit face scan."""
+    """Atomically update today's lecture attendance row for an entry or exit face scan."""
     now_dt = timezone.now()
     now_time = timezone.localtime(now_dt).time().replace(microsecond=0)
+    lecture = session.lecture or _resolve_active_lecture()
     try:
         with transaction.atomic():
             _create_absent_rows(session)
             record, _created = Attendance.objects.get_or_create(
                 student=student,
                 date=today,
+                lecture=lecture,
                 defaults={"session": session, "status": Attendance.Status.ABSENT},
             )
             record = Attendance.objects.select_for_update().get(pk=record.pk)
             changed, action, message, remaining = _update_record_for_scan(
-                record, student, mode, hold_roll, now_dt, now_time
+                record, student, lecture, mode, hold_roll, now_dt, now_time
             )
             return record, changed, action, message, remaining
     except IntegrityError:
         # A parallel camera request may have inserted/updated the same student a moment earlier.
         with transaction.atomic():
-            record = Attendance.objects.select_for_update().get(student=student, date=today)
+            record = Attendance.objects.select_for_update().get(student=student, date=today, lecture=lecture)
             changed, action, message, remaining = _update_record_for_scan(
-                record, student, mode, hold_roll, now_dt, now_time
+                record, student, lecture, mode, hold_roll, now_dt, now_time
             )
             return record, changed, action, message, remaining
 
@@ -450,7 +571,7 @@ def _apply_attendance_scan(
 @private_staff_view
 @require_POST
 def recognize_attendance(request):
-    """Accept one webcam JPEG, recognize one registered face and update today's session."""
+    """Accept one webcam JPEG, recognize one registered face and update the active lecture session."""
     try:
         if len(request.body) > 7 * 1024 * 1024:
             return JsonResponse({"recognized": False, "attendance_marked": False, "message": "The captured frame is too large. Please try again."}, status=413)
@@ -460,8 +581,9 @@ def recognize_attendance(request):
         if mode not in {"auto", "entry", "exit"}:
             mode = "auto"
         hold_roll = str(payload.get("hold_roll", "") or "").strip()
+        lecture_id = payload.get("lecture_id")
         image_bytes = decode_data_url(image_data, max_bytes=5 * 1024 * 1024)
-        students = Student.objects.exclude(face_encoding="").only("id", "name", "roll_number", "face_encoding")
+        students = Student.objects.exclude(face_encoding="").only("id", "name", "roll_number", "email", "face_encoding")
         student, _distance = recognize_face(image_bytes, students)
         if student is None:
             return JsonResponse({
@@ -470,7 +592,10 @@ def recognize_attendance(request):
                 "message": "Student not recognized.",
             })
         today = _today()
-        session = AttendanceSession.objects.filter(date=today).first()
+        target_lecture = _resolve_active_lecture(lecture_id)
+        session = AttendanceSession.objects.filter(date=today, lecture=target_lecture).select_related("lecture").first()
+        if session is None and not lecture_id:
+            session = AttendanceSession.objects.filter(date=today).select_related("lecture").first()
         if session is None:
             return JsonResponse({
                 "recognized": False,
@@ -484,18 +609,26 @@ def recognize_attendance(request):
                 "attendance_marked": False,
                 "student_name": student.name,
                 "roll_number": student.roll_number,
-                "message": "Today's attendance session has been finalized.",
+                "message": f"{session.lecture.name} attendance session has been finalized.",
             }, status=409)
 
+        lecture = session.lecture or target_lecture
         record, marked, action, message, cooldown_remaining = _apply_attendance_scan(
             student, session, today, mode, hold_roll=hold_roll
         )
+
+        email_notified = False
+        if marked and action == "entry":
+            email_notified = _send_entry_notification(student, lecture, record)
 
         return JsonResponse({
             "recognized": True,
             "action": action,
             "attendance_marked": marked,
             "status": record.status,
+            "lecture_name": lecture.name,
+            "lecture_completed": lecture.is_scheduled_ended(timezone.localtime().time()),
+            "email_notified": email_notified,
             "student_name": student.name,
             "roll_number": student.roll_number,
             "message": message,
@@ -533,12 +666,13 @@ def recognize_attendance(request):
 
 
 def _filtered_attendance(request):
-    queryset = Attendance.objects.select_related("student", "session").order_by(
+    queryset = Attendance.objects.select_related("student", "session", "lecture").order_by(
         "-date", "-last_scan_at", "-time", "student__name"
     )
     search = request.GET.get("q", "").strip()
     date_value = request.GET.get("date", "").strip()
     student_value = request.GET.get("student", "").strip()
+    lecture_value = request.GET.get("lecture", "").strip()
     if search:
         queryset = queryset.filter(Q(student__name__icontains=search) | Q(student__roll_number__icontains=search))
     if date_value:
@@ -552,7 +686,12 @@ def _filtered_attendance(request):
             queryset = queryset.filter(student_id=int(student_value))
         else:
             student_value = ""
-    return queryset, {"q": search, "date": date_value, "student": student_value}
+    if lecture_value:
+        if lecture_value.isdigit():
+            queryset = queryset.filter(lecture_id=int(lecture_value))
+        else:
+            lecture_value = ""
+    return queryset, {"q": search, "date": date_value, "student": student_value, "lecture": lecture_value}
 
 
 @private_staff_view
@@ -563,14 +702,15 @@ def attendance_records(request):
         "page_obj": page_obj,
         "filters": filters,
         "students": Student.objects.only("id", "name", "roll_number").order_by("name"),
+        "lectures": Lecture.ensure_defaults().order_by("lecture_number"),
     })
 
 
 @private_staff_view
 @require_POST
 def attendance_toggle_status(request, pk):
-    """Manually toggle a student's attendance between Present and Absent (e.g. if a student left early)."""
-    record = get_object_or_404(Attendance.objects.select_related("student"), pk=pk)
+    """Manually mark a student's lecture attendance Present (including late entry override) or Absent."""
+    record = get_object_or_404(Attendance.objects.select_related("student", "lecture"), pk=pk)
     action = request.POST.get("action", "").strip()
     now_time = timezone.localtime().time().replace(microsecond=0)
 
@@ -579,17 +719,19 @@ def attendance_toggle_status(request, pk):
         record.time = None
         record.exit_time = None
         record.last_scan_at = None
-        record.save(update_fields=["status", "time", "exit_time", "last_scan_at"])
+        record.marked_manually = True
+        record.save(update_fields=["status", "time", "exit_time", "last_scan_at", "marked_manually"])
         messages.warning(request, f"{record.student.name} marked Absent.")
     elif action == "mark_present" or (not action and record.status == Attendance.Status.ABSENT):
         record.status = Attendance.Status.PRESENT
         if record.time is None:
-            record.time = now_time
+            record.time = record.lecture.start_time if record.lecture else now_time
         if record.exit_time is None:
-            record.exit_time = now_time
+            record.exit_time = record.lecture.end_time if record.lecture else now_time
         record.last_scan_at = timezone.now()
-        record.save(update_fields=["status", "time", "exit_time", "last_scan_at"])
-        messages.success(request, f"{record.student.name} manually marked Present.")
+        record.marked_manually = True
+        record.save(update_fields=["status", "time", "exit_time", "last_scan_at", "marked_manually"])
+        messages.success(request, f"{record.student.name} manually marked Present by administrator.")
 
     next_url = request.POST.get("next") or request.META.get("HTTP_REFERER") or ""
     if not url_has_allowed_host_and_scheme(next_url, {request.get_host()}, require_https=request.is_secure()):
@@ -600,9 +742,14 @@ def attendance_toggle_status(request, pk):
 @private_staff_view
 @require_POST
 def finalize_session(request):
-    """Finalize today's opened session: any remaining Pending students without exit become Absent."""
+    """Finalize a lecture session for today: any remaining Pending students without exit become Absent."""
     today = _today()
-    session = AttendanceSession.objects.filter(date=today).first()
+    lecture_id = request.POST.get("lecture_id")
+    sessions = AttendanceSession.objects.filter(date=today)
+    if lecture_id and str(lecture_id).isdigit():
+        session = sessions.filter(lecture_id=int(lecture_id)).first()
+    else:
+        session = sessions.first()
     if session is None:
         messages.error(request, "No attendance session has been opened for today.")
         return redirect("dashboard")
@@ -615,7 +762,7 @@ def finalize_session(request):
             session.save(update_fields=["finalized_at"])
     messages.info(
         request,
-        f"Today's session finalized ({pending_count} pending record{'s' if pending_count != 1 else ''} marked Absent).",
+        f"{session.lecture.name if session.lecture else 'Session'} finalized ({pending_count} pending record{'s' if pending_count != 1 else ''} marked Absent).",
     )
     next_url = request.POST.get("next") or request.META.get("HTTP_REFERER") or ""
     if not url_has_allowed_host_and_scheme(next_url, {request.get_host()}, require_https=request.is_secure()):
@@ -632,19 +779,19 @@ def _safe_csv_text(value: str) -> str:
     return text
 
 
-@private_staff_view
-def attendance_export(request):
-    queryset, _filters = _filtered_attendance(request)
+def _write_attendance_csv(queryset, filename: str = "attendance_export.csv") -> HttpResponse:
+    """Serialize attendance records into a spreadsheet-safe CSV download."""
     response = HttpResponse(content_type="text/csv; charset=utf-8")
-    response["Content-Disposition"] = 'attachment; filename="attendance_export.csv"'
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
     response["Cache-Control"] = "private, no-store"
     writer = csv.writer(response)
-    writer.writerow(["Student Name", "Roll Number", "Branch", "Date", "Entry Time", "Exit Time", "Total Time Spent", "Status"])
+    writer.writerow(["Student Name", "Roll Number", "Branch", "Lecture", "Date", "Entry Time", "Exit Time", "Total Time Spent", "Status"])
     for record in queryset.iterator(chunk_size=500):
         writer.writerow([
             _safe_csv_text(record.student.name),
             _safe_csv_text(record.student.roll_number),
             _safe_csv_text(record.student.branch),
+            _safe_csv_text(record.lecture.name if record.lecture else "—"),
             record.date.strftime("%d-%m-%Y"),
             _format_record_time(record.date, record.time),
             _format_record_time(record.date, record.exit_time),
@@ -655,20 +802,303 @@ def attendance_export(request):
 
 
 @private_staff_view
+def attendance_export(request):
+    queryset, _filters = _filtered_attendance(request)
+    return _write_attendance_csv(queryset, filename="attendance_export.csv")
+
+
+@private_staff_view
 def settings_view(request):
-    form = PasswordChangeForm(request.user, request.POST if request.method == "POST" else None)
-    if request.method == "POST" and form.is_valid():
-        user = form.save()
-        update_session_auth_hash(request, user)
-        messages.success(request, "Your password was updated.")
-        return redirect("settings")
+    lectures = list(Lecture.ensure_defaults().order_by("lecture_number"))
+    form = PasswordChangeForm(request.user)
+    lecture_forms = {}
+
+    if request.method == "POST":
+        action_type = request.POST.get("action_type", "password").strip()
+        if action_type == "lecture":
+            lecture_id = request.POST.get("lecture_id")
+            target_lecture = get_object_or_404(Lecture, pk=lecture_id)
+            l_form = LectureScheduleForm(request.POST, instance=target_lecture, prefix=f"lec-{target_lecture.pk}")
+            if l_form.is_valid():
+                saved = l_form.save()
+                messages.success(
+                    request,
+                    f"{saved.name} schedule updated ({saved.start_time:%I:%M %p}–{saved.end_time:%I:%M %p}, entry {saved.entry_start_time:%I:%M %p}–{saved.entry_end_time:%I:%M %p}).",
+                )
+                return redirect("settings")
+            lecture_forms[target_lecture.pk] = l_form
+        else:
+            form = PasswordChangeForm(request.user, request.POST)
+            if form.is_valid():
+                user = form.save()
+                update_session_auth_hash(request, user)
+                messages.success(request, "Your password was updated.")
+                return redirect("settings")
+
+    lecture_entries = [
+        (
+            lec,
+            lecture_forms.get(lec.pk) or LectureScheduleForm(instance=lec, prefix=f"lec-{lec.pk}"),
+        )
+        for lec in lectures
+    ]
     return render(request, "settings.html", {
         "form": form,
+        "lecture_entries": lecture_entries,
         "timezone_name": timezone.get_current_timezone_name(),
         "recognition_tolerance": f"{settings.FACE_RECOGNITION_TOLERANCE:.2f}",
         "min_attendance_minutes": f"{settings.MIN_ATTENDANCE_MINUTES:g}",
         "cooldown_seconds": settings.RECOGNITION_COOLDOWN_SECONDS,
     })
+
+
+@never_cache
+def student_portal_login(request):
+    """Allow registered students to sign in using their Roll Number and Email to view lecture attendance."""
+    if request.session.get("student_portal_id"):
+        if Student.objects.filter(pk=request.session["student_portal_id"]).exists():
+            return redirect("student-portal")
+        request.session.pop("student_portal_id", None)
+
+    form = StudentPortalLoginForm(request.POST if request.method == "POST" else None)
+    if request.method == "POST" and form.is_valid():
+        roll = form.cleaned_data["roll_number"]
+        email = form.cleaned_data["email"]
+        student = Student.objects.filter(roll_number__iexact=roll, email__iexact=email).first()
+        if student is None:
+            form.add_error(None, "No registered student matched that Roll Number and Email address.")
+        else:
+            # Clear any existing Django staff/admin session so a student can never inherit admin access.
+            if request.user.is_authenticated:
+                logout(request)
+            request.session["student_portal_id"] = student.pk
+            return redirect("student-portal")
+    return render(request, "student_portal_login.html", {"form": form, "is_student_portal": True})
+
+
+def _get_portal_student(request) -> Student | None:
+    """Return the authenticated student for the Student Portal session, or None."""
+    student_id = request.session.get("student_portal_id")
+    if not student_id:
+        return None
+    student = Student.objects.filter(pk=student_id).first()
+    if student is None:
+        request.session.pop("student_portal_id", None)
+    return student
+
+
+def _format_duration_total(total_seconds: int) -> str:
+    """Format cumulative classroom seconds into a readable summary string."""
+    if total_seconds <= 0:
+        return "0m"
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    if minutes > 0:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
+def _filtered_student_records(request, student: Student):
+    """Filter a single student's attendance records by lecture, status, and date range."""
+    queryset = student.attendance_records.select_related("lecture", "session").order_by("-date", "lecture__lecture_number", "-time")
+    lecture_value = request.GET.get("lecture", "").strip()
+    status_value = request.GET.get("status", "").strip()
+    date_from = request.GET.get("date_from", "").strip()
+    date_to = request.GET.get("date_to", "").strip()
+
+    if lecture_value and lecture_value.isdigit():
+        queryset = queryset.filter(lecture_id=int(lecture_value))
+    else:
+        lecture_value = ""
+    if status_value in {Attendance.Status.PRESENT, Attendance.Status.PENDING, Attendance.Status.ABSENT}:
+        queryset = queryset.filter(status=status_value)
+    else:
+        status_value = ""
+    if date_from:
+        try:
+            datetime.strptime(date_from, "%Y-%m-%d")
+            queryset = queryset.filter(date__gte=date_from)
+        except ValueError:
+            date_from = ""
+    if date_to:
+        try:
+            datetime.strptime(date_to, "%Y-%m-%d")
+            queryset = queryset.filter(date__lte=date_to)
+        except ValueError:
+            date_to = ""
+
+    return queryset, {
+        "lecture": lecture_value,
+        "status": status_value,
+        "date_from": date_from,
+        "date_to": date_to,
+    }
+
+
+def _attendance_goal_insight(present: int, total: int, target_pct: int = 75) -> dict:
+    """Analyze whether a student meets the 75% attendance target and how many classes are needed/spare."""
+    if total == 0:
+        return {
+            "on_track": True,
+            "target": target_pct,
+            "headline": "No sessions recorded yet",
+            "detail": "Your attendance goal tracker activates once your first lecture session starts.",
+        }
+    pct = round((present * 100) / total)
+    target = target_pct / 100.0
+    if pct >= target_pct:
+        can_skip = max(math.floor((present - target * total) / target), 0)
+        detail = (
+            f"You can miss up to {can_skip} upcoming lecture{'s' if can_skip != 1 else ''} and stay at or above {target_pct}%."
+            if can_skip > 0
+            else f"Right at the {target_pct}% threshold — attend the next lecture to keep your buffer."
+        )
+        return {"on_track": True, "target": target_pct, "headline": f"On track ({pct}% ≥ {target_pct}%)", "detail": detail}
+    needed = max(math.ceil((target * total - present) / (1.0 - target)), 1)
+    return {
+        "on_track": False,
+        "target": target_pct,
+        "headline": f"Below {target_pct}% target ({pct}%)",
+        "detail": f"Attend the next {needed} consecutive lecture{'s' if needed != 1 else ''} to reach {target_pct}%.",
+    }
+
+
+@never_cache
+def student_portal(request):
+    """Student Attendance & Analytics Dashboard showing overall insights and First/Second/Third Lecture details."""
+    student = _get_portal_student(request)
+    if student is None:
+        return redirect("student-portal-login")
+
+    lectures = list(Lecture.ensure_defaults().order_by("lecture_number"))
+    all_records = list(
+        student.attendance_records.select_related("lecture", "session").order_by("-date", "lecture__lecture_number", "-time")
+    )
+    filtered_qs, filters = _filtered_student_records(request, student)
+    filtered_records = list(filtered_qs)
+
+    # Overall lifetime stats for this student
+    total_present = sum(1 for r in all_records if r.status == Attendance.Status.PRESENT)
+    total_pending = sum(1 for r in all_records if r.status == Attendance.Status.PENDING)
+    total_absent = sum(1 for r in all_records if r.status == Attendance.Status.ABSENT)
+    overall_total = len(all_records)
+    overall_percentage = round((total_present * 100) / overall_total) if overall_total else 0
+    distinct_days = len({r.date for r in all_records})
+    days_attended = len({r.date for r in all_records if r.status == Attendance.Status.PRESENT})
+
+    completed_durations = [r.duration_seconds for r in all_records if r.duration_seconds is not None and r.status == Attendance.Status.PRESENT]
+    total_seconds_spent = sum(completed_durations)
+    avg_seconds_spent = round(total_seconds_spent / len(completed_durations)) if completed_durations else 0
+
+    # Per-lecture analytics + filtered table rows
+    lecture_sections = []
+    chart_lecture_labels = []
+    chart_lecture_present = []
+    chart_lecture_pending = []
+    chart_lecture_absent = []
+    for lec in lectures:
+        if filters["lecture"] and int(filters["lecture"]) != lec.pk:
+            show_section = False
+        else:
+            show_section = True
+        lec_all = [r for r in all_records if r.lecture_id == lec.pk]
+        lec_filtered = [r for r in filtered_records if r.lecture_id == lec.pk]
+        present = sum(1 for r in lec_all if r.status == Attendance.Status.PRESENT)
+        pending = sum(1 for r in lec_all if r.status == Attendance.Status.PENDING)
+        absent = sum(1 for r in lec_all if r.status == Attendance.Status.ABSENT)
+        total = len(lec_all)
+        percentage = round((present * 100) / total) if total else 0
+        lec_secs = [r.duration_seconds for r in lec_all if r.duration_seconds is not None and r.status == Attendance.Status.PRESENT]
+        lec_avg_time = _format_duration_total(round(sum(lec_secs) / len(lec_secs))) if lec_secs else "—"
+
+        chart_lecture_labels.append(lec.name)
+        chart_lecture_present.append(present)
+        chart_lecture_pending.append(pending)
+        chart_lecture_absent.append(absent)
+
+        lecture_sections.append({
+            "lecture": lec,
+            "show_section": show_section,
+            "records": lec_filtered,
+            "present_count": present,
+            "pending_count": pending,
+            "absent_count": absent,
+            "total_count": total,
+            "percentage": percentage,
+            "avg_time_spent": lec_avg_time,
+        })
+
+    # Daily attendance trend across up to 10 most recent class days
+    daily_map = defaultdict(lambda: {"present": 0, "total": 0})
+    for r in all_records:
+        daily_map[r.date]["total"] += 1
+        if r.status == Attendance.Status.PRESENT:
+            daily_map[r.date]["present"] += 1
+    recent_days = sorted(daily_map.keys())[-10:]
+    daily_labels = [d.strftime("%d %b") for d in recent_days]
+    daily_present = [daily_map[d]["present"] for d in recent_days]
+    daily_total = [daily_map[d]["total"] for d in recent_days]
+
+    chart_data = {
+        "today_present": total_present,
+        "today_pending": total_pending,
+        "today_absent": total_absent,
+        "lecture_labels": chart_lecture_labels,
+        "lecture_present": chart_lecture_present,
+        "lecture_pending": chart_lecture_pending,
+        "lecture_absent": chart_lecture_absent,
+        "daily_labels": daily_labels,
+        "daily_present": daily_present,
+        "daily_total": daily_total,
+    }
+
+    return render(request, "student_portal.html", {
+        "is_student_portal": True,
+        "student": student,
+        "lectures": lectures,
+        "filters": filters,
+        "lecture_sections": lecture_sections,
+        "filtered_count": len(filtered_records),
+        "total_present": total_present,
+        "total_pending": total_pending,
+        "total_absent": total_absent,
+        "overall_total": overall_total,
+        "overall_percentage": overall_percentage,
+        "distinct_days": distinct_days,
+        "days_attended": days_attended,
+        "total_time_spent_label": _format_duration_total(total_seconds_spent),
+        "avg_time_spent_label": _format_duration_total(avg_seconds_spent) if completed_durations else "—",
+        "goal_insight": _attendance_goal_insight(total_present, overall_total),
+        "chart_data": chart_data,
+    })
+
+
+@never_cache
+def student_portal_photo(request):
+    """Serve the logged-in student's own profile photo inside the Student Portal."""
+    student = _get_portal_student(request)
+    if student is None:
+        raise Http404("Unauthorized")
+    return _serve_student_photo(student)
+
+
+@never_cache
+def student_portal_export(request):
+    """Export only the logged-in student's own filtered attendance records to CSV."""
+    student = _get_portal_student(request)
+    if student is None:
+        return redirect("student-portal-login")
+    queryset, _filters = _filtered_student_records(request, student)
+    safe_roll = "".join(ch for ch in student.roll_number if ch.isalnum() or ch in {"-", "_"}) or "student"
+    return _write_attendance_csv(queryset, filename=f"{safe_roll}_attendance.csv")
+
+
+@require_POST
+def student_portal_logout(request):
+    request.session.pop("student_portal_id", None)
+    return redirect("student-portal-login")
 
 
 def route_manifest(request):

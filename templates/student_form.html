@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}{{ page_title }} · Campus AI Attendance{% endblock %}
+{% block title %}{{ page_title }} · FaceAttend{% endblock %}
 {% block page_heading %}{{ page_title }}{% endblock %}
 {% block content %}
 <section class="page-heading-row"><div><div class="eyebrow">STUDENT DIRECTORY</div><h1>{{ page_title }}</h1><p class="muted">{% if is_edit %}Update verified student information and, if needed, replace the face photo.{% else %}Add student details and capture one clear face for recognition.{% endif %}</p></div><a class="button button-ghost" href="{% if is_edit %}{% url 'student-detail' student.pk %}{% else %}{% url 'student-list' %}{% endif %}">← Back</a></section>

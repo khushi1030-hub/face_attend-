@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Sign in · Campus AI Attendance{% endblock %}
+{% block title %}Sign in · FaceAttend{% endblock %}
 {% block auth_content %}
 <div class="auth-screen">
   <section class="auth-panel glass-panel">
-    <a class="auth-brand" href="{% url 'login' %}"><img src="{% static 'images/project-logo.png' %}" alt="" width="48" height="48"><span><strong>Campus<span>AI</span></strong><small>ATTENDANCE MANAGEMENT</small></span></a>
+    <a class="auth-brand" href="{% url 'login' %}"><img src="{% static 'images/project-logo.png' %}" alt="" width="48" height="48"><span><strong>Face<span>Attend</span></strong><small>ATTENDANCE MANAGEMENT</small></span></a>
     <div class="auth-eyebrow"><span class="eyebrow-dot"></span> SECURE ADMIN PORTAL</div>
     <h1>Welcome back.</h1>
     <p class="muted">Sign in with your administrator account to manage attendance.</p>
@@ -20,7 +20,8 @@
       <button class="button button-primary button-full" type="submit">Sign in <span aria-hidden="true">→</span></button>
     </form>
     <div class="auth-footnote"><span class="secure-lock">◆</span> Your session is protected with Django authentication and CSRF security.</div>
+    <div class="auth-footnote" style="margin-top:12px;padding-top:12px;"><span class="secure-lock">♙</span> Student? <a class="text-link" href="{% url 'student-portal-login' %}">View your lecture attendance →</a></div>
   </section>
-  <aside class="auth-aside"><div class="ambient-orb orb-one"></div><div class="ambient-orb orb-two"></div><div class="auth-aside-content"><div class="scan-symbol"><span></span><span></span><span></span><span></span><i></i></div><div class="eyebrow">SMARTER CAMPUS OPERATIONS</div><h2>Attendance,<br><em>with clarity.</em></h2><p>Secure face recognition. Reliable daily records. A simpler view of campus presence.</p><div class="auth-aside-line"><span></span> Built for the classroom</div></div><div class="auth-aside-footer">CAMPUS AI ATTENDANCE <span>·</span> ADMIN CONSOLE</div></aside>
+  <aside class="auth-aside"><div class="ambient-orb orb-one"></div><div class="ambient-orb orb-two"></div><div class="auth-aside-content"><div class="scan-symbol"><span></span><span></span><span></span><span></span><i></i></div><div class="eyebrow">SMARTER CAMPUS OPERATIONS</div><h2>Attendance,<br><em>with clarity.</em></h2><p>Secure face recognition. Reliable daily records. A simpler view of campus presence.</p><div class="auth-aside-line"><span></span> Built for the classroom</div></div><div class="auth-aside-footer">FACEATTEND <span>·</span> ADMIN CONSOLE</div></aside>
 </div>
 {% endblock %}

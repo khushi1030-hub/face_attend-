@@ -3,13 +3,14 @@ import base64
 import csv
 import io
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 from django.contrib.auth import get_user_model
+from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import DatabaseError, IntegrityError, transaction
 from django.test import Client, TestCase
@@ -18,7 +19,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .face_recognition_utils import FaceRecognitionError, compare_faces, generate_face_encoding
-from .models import Attendance, AttendanceSession, Student
+from .models import Attendance, AttendanceSession, Lecture, Student
 
 
 def make_image_bytes(color=(245, 245, 245), image_format="JPEG"):
@@ -40,12 +41,12 @@ class StaffTestCase(TestCase):
     def setUp(self):
         User = get_user_model()
         self.user = User.objects.create_user(
-            username="campus-admin",
+            username="faceattend-admin",
             password="Strong-passphrase-2026!",
             is_staff=True,
             is_superuser=True,
         )
-        self.client.login(username="campus-admin", password="Strong-passphrase-2026!")
+        self.client.login(username="faceattend-admin", password="Strong-passphrase-2026!")
 
     def make_student(self, name="Aisha Mehta", roll="23CSE101", encoding=None):
         return Student.objects.create(
@@ -67,7 +68,7 @@ class AuthenticationAndPageTests(StaffTestCase):
 
     def test_staff_login_and_post_logout_work(self):
         self.client.logout()
-        response = self.client.post(reverse("login"), {"username": "campus-admin", "password": "Strong-passphrase-2026!"})
+        response = self.client.post(reverse("login"), {"username": "faceattend-admin", "password": "Strong-passphrase-2026!"})
         self.assertRedirects(response, reverse("dashboard"))
         response = self.client.post(reverse("logout"))
         self.assertRedirects(response, reverse("login"))
@@ -80,7 +81,7 @@ class AuthenticationAndPageTests(StaffTestCase):
         self.assertIsNotNone(csrf_cookie)
         response = client.post(
             reverse("login"),
-            {"username": "campus-admin", "password": "Strong-passphrase-2026!"},
+            {"username": "faceattend-admin", "password": "Strong-passphrase-2026!"},
             HTTP_X_CSRFTOKEN=csrf_cookie.value,
         )
         self.assertRedirects(response, reverse("dashboard"))
@@ -116,7 +117,7 @@ class AuthenticationAndPageTests(StaffTestCase):
 class StudentManagementTests(StaffTestCase):
     def setUp(self):
         super().setUp()
-        self.temporary_media = TemporaryDirectory(prefix="campus-attendance-tests-")
+        self.temporary_media = TemporaryDirectory(prefix="faceattend-tests-")
         self.addCleanup(self.temporary_media.cleanup)
         self.media_settings = override_settings(MEDIA_ROOT=self.temporary_media.name)
         self.media_settings.enable()
@@ -318,6 +319,27 @@ class RecognitionUtilityTests(TestCase):
 
 
 class AttendanceWorkflowTests(StaffTestCase):
+    def _configure_lecture(
+        self,
+        lecture_number=1,
+        start=time(9, 0),
+        end=time(10, 0),
+        entry_start=time(9, 0),
+        entry_end=time(9, 15),
+    ):
+        Lecture.ensure_defaults()
+        lecture = Lecture.objects.get(lecture_number=lecture_number)
+        lecture.start_time = start
+        lecture.end_time = end
+        lecture.entry_start_time = entry_start
+        lecture.entry_end_time = entry_end
+        lecture.save()
+        return lecture
+
+    def _local_dt(self, hour, minute, second=0, day_offset=0):
+        target_day = timezone.localdate() + timedelta(days=day_offset)
+        return timezone.make_aware(datetime.combine(target_day, time(hour, minute, second)))
+
     def test_opening_mark_attendance_creates_session_and_absent_rows(self):
         first = self.make_student()
         second = self.make_student(name="Mina Patel", roll="23CSE102")
@@ -328,11 +350,15 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertEqual(session.records.filter(status=Attendance.Status.ABSENT).count(), 2)
         self.assertSetEqual(set(session.records.values_list("student_id", flat=True)), {first.pk, second.pk})
 
-    def test_recognized_student_is_marked_pending_once_and_cooldown_blocks_duplicate(self):
+    def test_recognized_student_is_marked_pending_sends_email_and_cooldown_blocks_duplicate(self):
         student = self.make_student()
-        self.client.get(reverse("mark-attendance"))
-        frame = json.dumps({"image": image_data_url()})
-        with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
+        lecture = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        self.client.get(reverse("mark-attendance") + f"?lecture={lecture.pk}")
+        frame = json.dumps({"image": image_data_url(), "lecture_id": lecture.pk})
+        t_entry = self._local_dt(9, 5)
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)), patch(
+            "django.utils.timezone.now", return_value=t_entry
+        ):
             first = self.client.post(reverse("recognize-attendance"), data=frame, content_type="application/json")
             second = self.client.post(reverse("recognize-attendance"), data=frame, content_type="application/json")
         self.assertEqual(first.status_code, 200)
@@ -340,11 +366,13 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertEqual(first.json()["attendance_marked"], True)
         self.assertEqual(first.json()["action"], "entry")
         self.assertEqual(first.json()["status"], Attendance.Status.PENDING)
+        self.assertEqual(first.json()["email_notified"], True)
         self.assertEqual(first.json()["student_name"], student.name)
         self.assertEqual(
             set(first.json()),
             {
                 "recognized", "action", "attendance_marked", "status",
+                "lecture_name", "lecture_completed", "email_notified",
                 "student_name", "roll_number", "message", "date", "time",
                 "entry_time", "exit_time", "total_time_spent", "cooldown_remaining",
             },
@@ -354,14 +382,21 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertTrue(first.json()["entry_time"])
         self.assertEqual(first.json()["exit_time"], "")
 
-        # Immediate repeat recognition within cooldown does not trigger exit or duplicate entry
+        # Entry email notification was sent to student's registered email
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [student.email])
+        self.assertIn("You have entered the class.", mail.outbox[0].body)
+
+        # Immediate repeat recognition within cooldown does not trigger exit or send duplicate email
         self.assertEqual(second.json()["attendance_marked"], False)
         self.assertEqual(second.json()["action"], "cooldown")
         self.assertEqual(second.json()["status"], Attendance.Status.PENDING)
-        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        self.assertEqual(len(mail.outbox), 1)
+        record = Attendance.objects.get(student=student, date=timezone.localdate(), lecture=lecture)
         self.assertEqual(record.status, Attendance.Status.PENDING)
         self.assertIsNone(record.exit_time)
-        self.assertEqual(Attendance.objects.filter(student=student, date=timezone.localdate()).count(), 1)
+        self.assertIsNotNone(record.entry_notified_at)
+        self.assertEqual(Attendance.objects.filter(student=student, date=timezone.localdate(), lecture=lecture).count(), 1)
 
     def test_unknown_face_creates_no_attendance(self):
         self.make_student()
@@ -471,7 +506,7 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertContains(filtered, one.roll_number)
         exported = self.client.get(reverse("attendance-export"), {"student": one.pk})
         rows = list(csv.reader(io.StringIO(exported.content.decode("utf-8-sig"))))
-        self.assertEqual(rows[0], ["Student Name", "Roll Number", "Branch", "Date", "Entry Time", "Exit Time", "Total Time Spent", "Status"])
+        self.assertEqual(rows[0], ["Student Name", "Roll Number", "Branch", "Lecture", "Date", "Entry Time", "Exit Time", "Total Time Spent", "Status"])
         self.assertEqual(rows[1][0], one.name)
         self.assertEqual(rows[1][1], one.roll_number)
         self.assertEqual(rows[1][-1], Attendance.Status.PRESENT)
@@ -516,38 +551,39 @@ class AttendanceWorkflowTests(StaffTestCase):
         self.assertEqual(record.status, Attendance.Status.PRESENT)
         self.assertIsNotNone(record.time)
 
-    def test_auto_entry_pending_then_exit_present_and_reentry_policy(self):
+    def test_auto_entry_pending_then_exit_at_scheduled_end_marks_present_and_reentry_policy(self):
         student = self.make_student(name="Samir Khan", roll="23CSE109")
-        self.client.get(reverse("mark-attendance"))
-        frame_auto = json.dumps({"image": image_data_url()})
+        lecture = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        self.client.get(reverse("mark-attendance") + f"?lecture={lecture.pk}")
+        frame_auto = json.dumps({"image": image_data_url(), "lecture_id": lecture.pk})
 
-        t0 = timezone.now() - timedelta(minutes=45)
-        t1 = t0 + timedelta(minutes=45)
+        t_entry = self._local_dt(9, 5)
+        t_exit = self._local_dt(10, 2)
 
         with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
-            # 1. Student enters -> Entry Time saved -> Pending
-            with patch("django.utils.timezone.now", return_value=t0):
+            # 1. Student enters within entry window -> Entry Time saved -> Pending
+            with patch("django.utils.timezone.now", return_value=t_entry):
                 entry_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
             self.assertEqual(entry_resp.json()["attendance_marked"], True)
             self.assertEqual(entry_resp.json()["action"], "entry")
             self.assertEqual(entry_resp.json()["status"], Attendance.Status.PENDING)
-            record = Attendance.objects.get(student=student, date=timezone.localdate())
+            record = Attendance.objects.get(student=student, date=timezone.localdate(), lecture=lecture)
             self.assertEqual(record.status, Attendance.Status.PENDING)
             self.assertIsNotNone(record.time)
             self.assertIsNone(record.exit_time)
 
             # 2. Student remains inside -> dashboard shows Pending (not Absent)
-            dash = self.client.get(reverse("dashboard"))
+            dash = self.client.get(reverse("dashboard") + f"?lecture={lecture.pk}")
             self.assertEqual(dash.context["pending_today"], 1)
             self.assertEqual(dash.context["present_today"], 0)
             self.assertEqual(dash.context["absent_today"], 0)
             self.assertContains(dash, "In progress")
 
-            # Continuous camera presence with hold_roll does not trigger premature exit even after cooldown
-            with patch("django.utils.timezone.now", return_value=t1):
+            # Continuous camera presence with hold_roll does not trigger premature exit even after lecture ends
+            with patch("django.utils.timezone.now", return_value=t_exit):
                 held_resp = self.client.post(
                     reverse("recognize-attendance"),
-                    data=json.dumps({"image": image_data_url(), "hold_roll": student.roll_number}),
+                    data=json.dumps({"image": image_data_url(), "lecture_id": lecture.pk, "hold_roll": student.roll_number}),
                     content_type="application/json",
                 )
             self.assertEqual(held_resp.json()["attendance_marked"], False)
@@ -555,81 +591,265 @@ class AttendanceWorkflowTests(StaffTestCase):
             record.refresh_from_db()
             self.assertEqual(record.status, Attendance.Status.PENDING)
 
-            # 3. Student re-detected after stepping away & cooldown -> Exit Time saved -> Present
-            with patch("django.utils.timezone.now", return_value=t1), override_settings(MIN_ATTENDANCE_MINUTES=30):
+            # 3. Student re-detected at/after scheduled ending time -> Exit Time saved -> Permanently Present
+            with patch("django.utils.timezone.now", return_value=t_exit):
                 exit_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
             self.assertEqual(exit_resp.json()["attendance_marked"], True)
             self.assertEqual(exit_resp.json()["action"], "exit")
             self.assertEqual(exit_resp.json()["status"], Attendance.Status.PRESENT)
+            self.assertEqual(exit_resp.json()["lecture_completed"], True)
             self.assertTrue(exit_resp.json()["entry_time"])
             self.assertTrue(exit_resp.json()["exit_time"])
-            self.assertIn("45m", exit_resp.json()["total_time_spent"])
+            self.assertIn("57m", exit_resp.json()["total_time_spent"])
             record.refresh_from_db()
             self.assertEqual(record.status, Attendance.Status.PRESENT)
             self.assertIsNotNone(record.time)
             self.assertIsNotNone(record.exit_time)
 
-            # 4. Student scans again after completing session -> single record per day preserved
-            with patch("django.utils.timezone.now", return_value=t1 + timedelta(minutes=5)):
+            # 4. Student scans again after completing lecture -> remains permanently Present, single row preserved
+            with patch("django.utils.timezone.now", return_value=self._local_dt(10, 5)):
                 again_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
             self.assertEqual(again_resp.json()["attendance_marked"], False)
             self.assertEqual(again_resp.json()["action"], "completed")
-            self.assertEqual(Attendance.objects.filter(student=student, date=timezone.localdate()).count(), 1)
+            self.assertEqual(Attendance.objects.filter(student=student, date=timezone.localdate(), lecture=lecture).count(), 1)
 
-    def test_exit_below_minimum_duration_marks_absent(self):
+    def test_early_exit_before_lecture_end_stays_pending(self):
         student = self.make_student(name="Neha Verma", roll="23CSE112")
-        self.client.get(reverse("mark-attendance"))
-        frame_auto = json.dumps({"image": image_data_url()})
-
-        t0 = timezone.now() - timedelta(minutes=10)
-        t1 = t0 + timedelta(minutes=5)
+        lecture = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        self.client.get(reverse("mark-attendance") + f"?lecture={lecture.pk}")
+        frame_auto = json.dumps({"image": image_data_url(), "lecture_id": lecture.pk})
 
         with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
-            with patch("django.utils.timezone.now", return_value=t0):
+            with patch("django.utils.timezone.now", return_value=self._local_dt(9, 5)):
                 self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
-            with patch("django.utils.timezone.now", return_value=t1), override_settings(MIN_ATTENDANCE_MINUTES=30):
+            # Exits at 09:40 (before scheduled 10:00 end time)
+            with patch("django.utils.timezone.now", return_value=self._local_dt(9, 40)):
                 exit_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
 
         self.assertEqual(exit_resp.json()["attendance_marked"], True)
         self.assertEqual(exit_resp.json()["action"], "exit")
-        self.assertEqual(exit_resp.json()["status"], Attendance.Status.ABSENT)
-        record = Attendance.objects.get(student=student, date=timezone.localdate())
-        self.assertEqual(record.status, Attendance.Status.ABSENT)
+        self.assertEqual(exit_resp.json()["status"], Attendance.Status.PENDING)
+        record = Attendance.objects.get(student=student, date=timezone.localdate(), lecture=lecture)
+        self.assertEqual(record.status, Attendance.Status.PENDING)
         self.assertIsNotNone(record.time)
         self.assertIsNotNone(record.exit_time)
 
+    def test_entry_window_closes_automatically_and_admin_can_mark_late_student(self):
+        student = self.make_student(name="Late Student", roll="23CSE113")
+        lecture = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        self.client.get(reverse("mark-attendance") + f"?lecture={lecture.pk}")
+        frame_auto = json.dumps({"image": image_data_url(), "lecture_id": lecture.pk})
+
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
+            # Before entry window
+            with patch("django.utils.timezone.now", return_value=self._local_dt(8, 50)):
+                early_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
+            self.assertEqual(early_resp.json()["action"], "entry_not_open")
+            self.assertEqual(early_resp.json()["attendance_marked"], False)
+
+            # After entry window closed (09:20 > 09:15)
+            with patch("django.utils.timezone.now", return_value=self._local_dt(9, 20)):
+                late_resp = self.client.post(reverse("recognize-attendance"), data=frame_auto, content_type="application/json")
+            self.assertEqual(late_resp.json()["action"], "entry_closed")
+            self.assertEqual(late_resp.json()["attendance_marked"], False)
+            self.assertEqual(len(mail.outbox), 0)
+
+        record = Attendance.objects.get(student=student, date=timezone.localdate(), lecture=lecture)
+        self.assertEqual(record.status, Attendance.Status.ABSENT)
+        self.assertIsNone(record.time)
+
+        # Only admin can manually mark late student Present
+        manual = self.client.post(
+            reverse("attendance-toggle", args=[record.pk]),
+            {"action": "mark_present", "next": reverse("dashboard")},
+        )
+        self.assertRedirects(manual, reverse("dashboard"))
+        record.refresh_from_db()
+        self.assertEqual(record.status, Attendance.Status.PRESENT)
+        self.assertTrue(record.marked_manually)
+
+    def test_admin_can_configure_lecture_schedule_and_student_portal_displays_three_lectures(self):
+        lecture1 = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        # Admin updates First Lecture timings via Settings
+        resp = self.client.post(reverse("settings"), {
+            "action_type": "lecture",
+            "lecture_id": lecture1.pk,
+            f"lec-{lecture1.pk}-name": "First Lecture",
+            f"lec-{lecture1.pk}-start_time": "08:30",
+            f"lec-{lecture1.pk}-end_time": "09:30",
+            f"lec-{lecture1.pk}-entry_start_time": "08:30",
+            f"lec-{lecture1.pk}-entry_end_time": "08:45",
+            f"lec-{lecture1.pk}-is_active": "on",
+        })
+        self.assertRedirects(resp, reverse("settings"))
+        lecture1.refresh_from_db()
+        self.assertEqual(lecture1.start_time, time(8, 30))
+        self.assertEqual(lecture1.end_time, time(9, 30))
+        self.assertEqual(lecture1.entry_end_time, time(8, 45))
+        self.assertEqual(lecture1.duration_minutes, 60)
+
+        # Create attendance records across Lectures 1, 2, and 3 for a student
+        student = self.make_student(name="Ananya Roy", roll="23CSE120")
+        today = timezone.localdate()
+        l2 = Lecture.objects.get(lecture_number=2)
+        l3 = Lecture.objects.get(lecture_number=3)
+        s1 = AttendanceSession.objects.create(date=today, lecture=lecture1, opened_by=self.user)
+        s2 = AttendanceSession.objects.create(date=today, lecture=l2, opened_by=self.user)
+        s3 = AttendanceSession.objects.create(date=today, lecture=l3, opened_by=self.user)
+        Attendance.objects.create(student=student, session=s1, lecture=lecture1, date=today, time=time(8, 32), exit_time=time(9, 31), status=Attendance.Status.PRESENT)
+        Attendance.objects.create(student=student, session=s2, lecture=l2, date=today, time=time(10, 18), status=Attendance.Status.PENDING)
+        Attendance.objects.create(student=student, session=s3, lecture=l3, date=today, status=Attendance.Status.ABSENT)
+
+        # Student signs in to Student Attendance Portal
+        student_client = Client()
+        login_resp = student_client.post(reverse("student-portal-login"), {
+            "roll_number": "23cse120",
+            "email": student.email,
+        })
+        self.assertRedirects(login_resp, reverse("student-portal"))
+        portal = student_client.get(reverse("student-portal"))
+        self.assertEqual(portal.status_code, 200)
+        self.assertContains(portal, "First Lecture Attendance")
+        self.assertContains(portal, "Second Lecture Attendance")
+        self.assertContains(portal, "Third Lecture Attendance")
+        self.assertEqual(len(portal.context["lecture_sections"]), 3)
+        self.assertEqual(portal.context["total_present"], 1)
+        self.assertEqual(portal.context["total_pending"], 1)
+        self.assertEqual(portal.context["total_absent"], 1)
+
+    def test_student_portal_analytics_filtering_goal_insight_and_csv_isolation(self):
+        ananya = self.make_student(name="Ananya Roy", roll="23CSE120")
+        other = self.make_student(name="Vikram Sen", roll="23CSE121")
+        l1 = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        l2 = Lecture.objects.get(lecture_number=2)
+        l3 = Lecture.objects.get(lecture_number=3)
+        today = timezone.localdate()
+        s1 = AttendanceSession.objects.create(date=today, lecture=l1, opened_by=self.user)
+        s2 = AttendanceSession.objects.create(date=today, lecture=l2, opened_by=self.user)
+        s3 = AttendanceSession.objects.create(date=today, lecture=l3, opened_by=self.user)
+
+        Attendance.objects.create(student=ananya, session=s1, lecture=l1, date=today, time=time(9, 1), exit_time=time(10, 0), status=Attendance.Status.PRESENT)
+        Attendance.objects.create(student=ananya, session=s2, lecture=l2, date=today, time=time(10, 16), status=Attendance.Status.PENDING)
+        Attendance.objects.create(student=ananya, session=s3, lecture=l3, date=today, status=Attendance.Status.ABSENT)
+        Attendance.objects.create(student=other, session=s1, lecture=l1, date=today, time=time(9, 0), exit_time=time(10, 0), status=Attendance.Status.PRESENT)
+
+        anon_client = Client()
+        self.assertRedirects(anon_client.get(reverse("student-portal")), reverse("student-portal-login"))
+        self.assertRedirects(anon_client.get(reverse("student-portal-export")), reverse("student-portal-login"))
+        self.assertEqual(anon_client.get(reverse("student-portal-photo")).status_code, 404)
+
+        anon_client.post(reverse("student-portal-login"), {"roll_number": "23CSE120", "email": ananya.email})
+        portal = anon_client.get(reverse("student-portal"))
+        self.assertEqual(portal.status_code, 200)
+        self.assertEqual(portal.context["total_time_spent_label"], "59m")
+        self.assertEqual(portal.context["goal_insight"]["on_track"], False)
+        self.assertIn("Below 75% target", portal.context["goal_insight"]["headline"])
+        self.assertEqual(portal.context["chart_data"]["lecture_present"], [1, 0, 0])
+
+        # Filter by status=Present
+        filtered = anon_client.get(reverse("student-portal"), {"status": "Present"})
+        self.assertEqual(filtered.context["filtered_count"], 1)
+
+        # CSV export contains only Ananya's rows, never Vikram's
+        csv_resp = anon_client.get(reverse("student-portal-export"))
+        rows = list(csv.reader(io.StringIO(csv_resp.content.decode("utf-8-sig"))))
+        self.assertEqual(len(rows), 4)  # header + 3 lectures
+        self.assertTrue(all(r[1] == "23CSE120" for r in rows[1:]))
+
+        # Logout clears portal session
+        logout_resp = anon_client.post(reverse("student-portal-logout"))
+        self.assertRedirects(logout_resp, reverse("student-portal-login"))
+        self.assertRedirects(anon_client.get(reverse("student-portal")), reverse("student-portal-login"))
+
+    def test_student_cannot_access_admin_portal_or_inherit_staff_session(self):
+        student = self.make_student(name="Ananya Roy", roll="23CSE120")
+
+        # Even if an admin was previously logged into this same browser session, logging in as a student
+        # clears the admin session and blocks all admin routes.
+        self.assertEqual(self.client.get(reverse("dashboard")).status_code, 200)
+        login_resp = self.client.post(reverse("student-portal-login"), {
+            "roll_number": student.roll_number,
+            "email": student.email,
+        })
+        self.assertRedirects(login_resp, reverse("student-portal"))
+
+        portal_page = self.client.get(reverse("student-portal"))
+        self.assertNotContains(portal_page, "Admin Portal")
+
+        blocked_get_urls = [
+            reverse("dashboard"),
+            reverse("student-list"),
+            reverse("student-create"),
+            reverse("mark-attendance"),
+            reverse("attendance-records"),
+            reverse("attendance-export"),
+            reverse("settings"),
+            reverse("login"),
+            "/admin/",
+        ]
+        for url in blocked_get_urls:
+            with self.subTest(url=url):
+                resp = self.client.get(url)
+                self.assertRedirects(resp, reverse("student-portal"))
+
+        # POST / API admin endpoints are rejected with 403 Forbidden
+        self.assertEqual(
+            self.client.post(reverse("finalize-session")).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse("recognize-attendance"),
+                data=json.dumps({"image": image_data_url()}),
+                content_type="application/json",
+            ).status_code,
+            403,
+        )
+
     def test_finalize_session_marks_pending_students_absent_and_blocks_new_scans(self):
         student = self.make_student(name="Karan Mehta", roll="23CSE115")
-        self.client.get(reverse("mark-attendance"))
-        with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
-            self.client.post(reverse("recognize-attendance"), data=json.dumps({"image": image_data_url()}), content_type="application/json")
-        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        lecture = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        self.client.get(reverse("mark-attendance") + f"?lecture={lecture.pk}")
+        with patch("attendance.views.recognize_face", return_value=(student, 0.1)), patch(
+            "django.utils.timezone.now", return_value=self._local_dt(9, 5)
+        ):
+            self.client.post(
+                reverse("recognize-attendance"),
+                data=json.dumps({"image": image_data_url(), "lecture_id": lecture.pk}),
+                content_type="application/json",
+            )
+        record = Attendance.objects.get(student=student, date=timezone.localdate(), lecture=lecture)
         self.assertEqual(record.status, Attendance.Status.PENDING)
 
-        resp = self.client.post(reverse("finalize-session"), {"next": reverse("dashboard")})
+        resp = self.client.post(reverse("finalize-session"), {"lecture_id": lecture.pk, "next": reverse("dashboard")})
         self.assertRedirects(resp, reverse("dashboard"))
         record.refresh_from_db()
         self.assertEqual(record.status, Attendance.Status.ABSENT)
 
         with patch("attendance.views.recognize_face", return_value=(student, 0.1)):
-            locked = self.client.post(reverse("recognize-attendance"), data=json.dumps({"image": image_data_url()}), content_type="application/json")
+            locked = self.client.post(
+                reverse("recognize-attendance"),
+                data=json.dumps({"image": image_data_url(), "lecture_id": lecture.pk}),
+                content_type="application/json",
+            )
         self.assertEqual(locked.status_code, 409)
         self.assertIn("finalized", locked.json()["message"])
 
     def test_database_error_returns_500_without_corrupting_attendance(self):
         student = self.make_student(name="Pooja Rao", roll="23CSE118")
-        self.client.get(reverse("mark-attendance"))
+        lecture = self._configure_lecture(1, time(9, 0), time(10, 0), time(9, 0), time(9, 15))
+        self.client.get(reverse("mark-attendance") + f"?lecture={lecture.pk}")
         with patch("attendance.views.recognize_face", return_value=(student, 0.1)), patch(
             "attendance.views._apply_attendance_scan", side_effect=DatabaseError("Simulated DB failure")
         ):
             response = self.client.post(
                 reverse("recognize-attendance"),
-                data=json.dumps({"image": image_data_url()}),
+                data=json.dumps({"image": image_data_url(), "lecture_id": lecture.pk}),
                 content_type="application/json",
             )
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json()["attendance_marked"], False)
         self.assertIn("database error", response.json()["message"].lower())
-        record = Attendance.objects.get(student=student, date=timezone.localdate())
+        record = Attendance.objects.get(student=student, date=timezone.localdate(), lecture=lecture)
         self.assertEqual(record.status, Attendance.Status.ABSENT)
         self.assertIsNone(record.time)

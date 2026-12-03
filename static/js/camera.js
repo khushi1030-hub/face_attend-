@@ -67,6 +67,7 @@
       if (busy || !stream || attendanceVideo.readyState < 2) return;
       busy = true;
       const activeMode = document.getElementById('current-scan-mode')?.value || 'auto';
+      const lectureId = document.getElementById('selected-lecture-id')?.value || '';
       setStatus(status, 'scanning', activeMode === 'exit' ? 'Scanning departing face…' : 'Scanning face…', 'Comparing against verified student profiles.');
       canvas.width = attendanceVideo.videoWidth || 640; canvas.height = attendanceVideo.videoHeight || 480;
       canvas.getContext('2d').drawImage(attendanceVideo, 0, 0, canvas.width, canvas.height);
@@ -77,6 +78,7 @@
           body: JSON.stringify({
             image: canvas.toDataURL('image/jpeg', .82),
             mode: activeMode,
+            lecture_id: lectureId || null,
             hold_roll: activeMode === 'auto' ? heldRoll : '',
           })
         });
@@ -85,6 +87,7 @@
           payload.entry_time ? `Entry: ${payload.entry_time}` : '',
           payload.exit_time ? `Exit: ${payload.exit_time}` : '',
           payload.total_time_spent && payload.exit_time ? `Duration: ${payload.total_time_spent}` : '',
+          payload.email_notified ? 'Email sent' : '',
         ].filter(Boolean).join(' · ');
         const detail = [payload.message, payload.roll_number, payload.date, times || payload.time].filter(Boolean).join(' · ');
 
@@ -106,10 +109,12 @@
           } else if (payload.action === 'exit' && payload.attendance_marked) {
             exitScans += 1;
             if (exitCount) exitCount.textContent = exitScans;
-            const kind = payload.status === 'Present' ? 'success' : 'error';
-            const prefix = payload.status === 'Present' ? '✓' : '✕';
+            const kind = payload.status === 'Present' ? 'success' : payload.status === 'Pending' ? 'warning' : 'error';
+            const prefix = payload.status === 'Present' ? '✓' : payload.status === 'Pending' ? '◷' : '✕';
             setStatus(status, kind, `${prefix} ${payload.student_name} (${payload.status})`, detail);
-          } else if (payload.action === 'cooldown' || payload.action === 'still_present' || payload.action === 'already_entered') {
+          } else if (payload.action === 'entry_closed' || payload.action === 'entry_not_open') {
+            setStatus(status, 'error', `✕ ${payload.student_name} (Entry Closed)`, detail);
+          } else if (payload.action === 'cooldown' || payload.action === 'still_present' || payload.action === 'already_entered' || payload.action === 'completed_pending') {
             setStatus(status, 'warning', `${payload.student_name} · ${payload.status || 'Pending'}`, detail);
           } else if (payload.action === 'completed') {
             setStatus(status, payload.status === 'Present' ? 'success' : 'warning', `${payload.student_name} (${payload.status})`, detail);
