@@ -4,7 +4,7 @@ from django import forms
 from django.conf import settings
 from django.core.exceptions import ValidationError
 
-from .models import Student
+from .models import Lecture, Student
 
 
 class StudentForm(forms.ModelForm):
@@ -91,3 +91,52 @@ class StudentForm(forms.ModelForm):
         elif not uploaded and not webcam and not self.instance.pk:
             self.add_error("profile_image", "Upload a profile photo or capture the student's face with the webcam.")
         return cleaned
+
+
+class LectureScheduleForm(forms.ModelForm):
+    """Admin form to configure lecture duration, ending time, and student entry window."""
+
+    class Meta:
+        model = Lecture
+        fields = ("name", "start_time", "end_time", "entry_start_time", "entry_end_time", "is_active")
+        widgets = {
+            "name": forms.TextInput(attrs={"placeholder": "e.g. First Lecture"}),
+            "start_time": forms.TimeInput(attrs={"type": "time", "step": "60"}, format="%H:%M"),
+            "end_time": forms.TimeInput(attrs={"type": "time", "step": "60"}, format="%H:%M"),
+            "entry_start_time": forms.TimeInput(attrs={"type": "time", "step": "60"}, format="%H:%M"),
+            "entry_end_time": forms.TimeInput(attrs={"type": "time", "step": "60"}, format="%H:%M"),
+        }
+
+    def clean(self):
+        cleaned = super().clean()
+        start = cleaned.get("start_time")
+        end = cleaned.get("end_time")
+        entry_start = cleaned.get("entry_start_time")
+        entry_end = cleaned.get("entry_end_time")
+
+        if start and end and end <= start:
+            self.add_error("end_time", "Lecture ending time must be after the starting time.")
+        if entry_start and entry_end and entry_end < entry_start:
+            self.add_error("entry_end_time", "Entry closing time cannot be earlier than entry start time.")
+        if entry_end and end and entry_end > end:
+            self.add_error("entry_end_time", "Entry window must close on or before the lecture ending time.")
+        return cleaned
+
+
+class StudentPortalLoginForm(forms.Form):
+    """Student authentication using registered roll number and email address."""
+
+    roll_number = forms.CharField(
+        max_length=32,
+        widget=forms.TextInput(attrs={"placeholder": "e.g. 23CSE101", "autocomplete": "off"}),
+    )
+    email = forms.EmailField(
+        max_length=254,
+        widget=forms.EmailInput(attrs={"placeholder": "student@college.edu", "autocomplete": "email"}),
+    )
+
+    def clean_roll_number(self):
+        return self.cleaned_data["roll_number"].strip().upper()
+
+    def clean_email(self):
+        return self.cleaned_data["email"].strip().lower()

@@ -1,8 +1,98 @@
 {% extends "base.html" %}
-{% block title %}Settings · Campus AI Attendance{% endblock %}
+{% block title %}Settings · FaceAttend{% endblock %}
 {% block page_heading %}Settings{% endblock %}
 {% block content %}
-<section class="page-heading-row"><div><div class="eyebrow">ADMINISTRATION</div><h1>Settings</h1><p class="muted">Account security and attendance configuration.</p></div></section>
-<div class="settings-grid"><section class="panel settings-card"><div class="panel-heading"><div><div class="eyebrow">ADMIN ACCOUNT</div><h2>Change password</h2><p class="muted">Choose a strong password for your administrator account.</p></div><span class="settings-icon">◆</span></div><form method="post" class="settings-form">{% csrf_token %}{% for field in form %}<div class="form-field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<small class="field-hint">{{ field.help_text|safe }}</small>{% endif %}{% for error in field.errors %}<small class="field-error">{{ error }}</small>{% endfor %}</div>{% endfor %}{% if form.non_field_errors %}<div class="field-error">{{ form.non_field_errors }}</div>{% endif %}<button class="button button-primary" type="submit">Update password →</button></form></section>
-<section class="panel settings-card"><div class="panel-heading"><div><div class="eyebrow">SYSTEM CONFIGURATION</div><h2>Attendance settings</h2><p class="muted">Values currently used by this development environment.</p></div><span class="settings-icon">⚙</span></div><dl class="system-settings"><div><dt>Attendance timezone</dt><dd>{{ timezone_name }}</dd></div><div><dt>Session policy</dt><dd>One session per local date (Entry → Pending → Exit)</dd></div><div><dt>Minimum duration</dt><dd>{{ min_attendance_minutes }} min required for Present</dd></div><div><dt>Recognition cooldown</dt><dd>{{ cooldown_seconds }}s between entry and exit scans</dd></div><div><dt>Recognition tolerance</dt><dd>{{ recognition_tolerance }} distance</dd></div><div><dt>Database</dt><dd>SQLite · local development</dd></div><div><dt>Face encodings</dt><dd><span class="verified-mark">✓</span> Stored server-side</dd></div></dl><div class="settings-note"><strong>Configuration file</strong><p>Copy <code>.env.example</code> to <code>.env</code> for local configuration. Never commit the secret key or uploaded student photos.</p></div></section></div>
+<section class="page-heading-row"><div><div class="eyebrow">ADMINISTRATION</div><h1>Settings &amp; Lecture Timings</h1><p class="muted">Configure lecture entry windows, durations, scheduled ending times, and account security.</p></div></section>
+
+<section class="lecture-settings-section">
+  <div class="section-intro">
+    <div class="eyebrow">LECTURE SCHEDULE &amp; ENTRY WINDOWS</div>
+    <h2>Configure First, Second, and Third Lecture Timings</h2>
+    <p class="muted">Students can only register entry inside each lecture's entry window. Attendance is permanently marked Present only when both entry and scheduled exit conditions are fulfilled.</p>
+  </div>
+  <div class="lecture-cards-grid">
+    {% for lecture, l_form in lecture_entries %}
+    <section class="panel lecture-setting-card">
+      <div class="panel-heading">
+        <div>
+          <div class="eyebrow">LECTURE {{ lecture.lecture_number }} · {{ lecture.duration_minutes }} MIN</div>
+          <h2>{{ lecture.name }}</h2>
+          <p class="muted">{{ lecture.start_time|time:"g:i A" }} – {{ lecture.end_time|time:"g:i A" }}</p>
+        </div>
+        <span class="status-pill {% if lecture.is_active %}status-active{% else %}status-absent{% endif %}"><i></i>{% if lecture.is_active %}Active{% else %}Inactive{% endif %}</span>
+      </div>
+      <form method="post" class="settings-form lecture-form" data-lecture-form>
+        {% csrf_token %}
+        <input type="hidden" name="action_type" value="lecture">
+        <input type="hidden" name="lecture_id" value="{{ lecture.pk }}">
+        <div class="form-field">
+          <label for="{{ l_form.name.id_for_label }}">Lecture title</label>
+          {{ l_form.name }}
+          {% for error in l_form.name.errors %}<small class="field-error">{{ error }}</small>{% endfor %}
+        </div>
+        <div class="time-pair-grid">
+          <div class="form-field">
+            <label for="{{ l_form.start_time.id_for_label }}">Lecture start time</label>
+            {{ l_form.start_time }}
+            {% for error in l_form.start_time.errors %}<small class="field-error">{{ error }}</small>{% endfor %}
+          </div>
+          <div class="form-field">
+            <label for="{{ l_form.end_time.id_for_label }}">Scheduled end time</label>
+            {{ l_form.end_time }}
+            {% for error in l_form.end_time.errors %}<small class="field-error">{{ error }}</small>{% endfor %}
+          </div>
+        </div>
+        <div class="form-field">
+          <label>Quick duration preset</label>
+          <div class="duration-presets">
+            <button type="button" class="button button-ghost button-compact" data-duration-preset="30">30m</button>
+            <button type="button" class="button button-ghost button-compact" data-duration-preset="45">45m</button>
+            <button type="button" class="button button-ghost button-compact" data-duration-preset="60">1 hr</button>
+            <button type="button" class="button button-ghost button-compact" data-duration-preset="90">1.5 hr</button>
+          </div>
+        </div>
+        <div class="time-pair-grid">
+          <div class="form-field">
+            <label for="{{ l_form.entry_start_time.id_for_label }}">Entry window opens</label>
+            {{ l_form.entry_start_time }}
+            {% for error in l_form.entry_start_time.errors %}<small class="field-error">{{ error }}</small>{% endfor %}
+          </div>
+          <div class="form-field">
+            <label for="{{ l_form.entry_end_time.id_for_label }}">Entry window closes</label>
+            {{ l_form.entry_end_time }}
+            {% for error in l_form.entry_end_time.errors %}<small class="field-error">{{ error }}</small>{% endfor %}
+          </div>
+        </div>
+        <label class="checkbox-inline">{{ l_form.is_active }} <span>Enable this lecture for attendance</span></label>
+        {% if l_form.non_field_errors %}<div class="field-error">{{ l_form.non_field_errors }}</div>{% endif %}
+        <button class="button button-primary" type="submit">Save {{ lecture.name }} →</button>
+      </form>
+    </section>
+    {% endfor %}
+  </div>
+</section>
+
+<div class="settings-grid" style="margin-top:24px;">
+  <section class="panel settings-card"><div class="panel-heading"><div><div class="eyebrow">ADMIN ACCOUNT</div><h2>Change password</h2><p class="muted">Choose a strong password for your administrator account.</p></div><span class="settings-icon">◆</span></div><form method="post" class="settings-form">{% csrf_token %}<input type="hidden" name="action_type" value="password">{% for field in form %}<div class="form-field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<small class="field-hint">{{ field.help_text|safe }}</small>{% endif %}{% for error in field.errors %}<small class="field-error">{{ error }}</small>{% endfor %}</div>{% endfor %}{% if form.non_field_errors %}<div class="field-error">{{ form.non_field_errors }}</div>{% endif %}<button class="button button-primary" type="submit">Update password →</button></form></section>
+  <section class="panel settings-card"><div class="panel-heading"><div><div class="eyebrow">SYSTEM CONFIGURATION</div><h2>Attendance settings</h2><p class="muted">Values currently used by this development environment.</p></div><span class="settings-icon">⚙</span></div><dl class="system-settings"><div><dt>Attendance timezone</dt><dd>{{ timezone_name }}</dd></div><div><dt>Session policy</dt><dd>Per-lecture sessions (Entry Window → Pending → Scheduled End)</dd></div><div><dt>Recognition cooldown</dt><dd>{{ cooldown_seconds }}s between entry and exit scans</dd></div><div><dt>Recognition tolerance</dt><dd>{{ recognition_tolerance }} distance</dd></div><div><dt>Database</dt><dd>SQLite · local development</dd></div><div><dt>Face encodings</dt><dd><span class="verified-mark">✓</span> Stored server-side</dd></div></dl><div class="settings-note"><strong>Email notifications</strong><p>Entry notifications ("You have entered the class.") are sent to each student's registered email. Configure <code>EMAIL_HOST</code> in <code>.env</code> for live SMTP delivery.</p></div></section>
+</div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+document.querySelectorAll('[data-lecture-form]').forEach((form) => {
+  const startInput = form.querySelector('input[name$="start_time"]');
+  const endInput = form.querySelector('input[name$="end_time"]');
+  form.querySelectorAll('[data-duration-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!startInput?.value || !endInput) return;
+      const [h, m] = startInput.value.split(':').map(Number);
+      const mins = Number(btn.dataset.durationPreset || 60);
+      const total = Math.min(h * 60 + m + mins, 23 * 60 + 59);
+      const eh = String(Math.floor(total / 60)).padStart(2, '0');
+      const em = String(total % 60).padStart(2, '0');
+      endInput.value = `${eh}:${em}`;
+    });
+  });
+});
+</script>
 {% endblock %}

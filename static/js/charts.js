@@ -43,6 +43,110 @@ document.addEventListener('DOMContentLoaded', () => {
   drawTrend();
   window.addEventListener('resize', drawTrend);
 
+  const amber = '#f5b86f';
+  const red = '#f17d87';
+
+  const drawLectureBars = () => {
+    const canvas = document.getElementById('student-lecture-chart');
+    const empty = document.querySelector('[data-empty="student-lecture"]');
+    if (!canvas) return;
+    const labels = data.lecture_labels || [];
+    const present = data.lecture_present || [];
+    const pending = data.lecture_pending || [];
+    const absent = data.lecture_absent || [];
+    const hasAny = [...present, ...pending, ...absent].some((v) => v > 0);
+    if (!labels.length || !hasAny) {
+      if (empty) empty.style.display = 'block';
+      return;
+    }
+    if (empty) empty.style.display = 'none';
+    const ctx = canvas.getContext('2d');
+    const width = canvas.clientWidth || 520;
+    const height = 220;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr; canvas.height = height * dpr; ctx.scale(dpr, dpr);
+    const left = 34, right = width - 14, top = 16, bottom = height - 30;
+    const max = Math.max(...present, ...pending, ...absent, 1);
+
+    ctx.font = '10px system-ui';
+    ctx.strokeStyle = grid; ctx.lineWidth = 1;
+    for (let step = 0; step <= 3; step += 1) {
+      const y = top + ((bottom - top) * step / 3);
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      ctx.fillStyle = muted; ctx.textAlign = 'right';
+      ctx.fillText(String(Math.round(max - (max * step / 3))), left - 7, y + 3);
+    }
+
+    const groupWidth = (right - left) / labels.length;
+    const barW = Math.min(18, Math.max(8, (groupWidth - 24) / 3));
+    labels.forEach((label, idx) => {
+      const centerX = left + groupWidth * (idx + 0.5);
+      const series = [
+        { val: present[idx] || 0, color: teal, offset: -barW - 3 },
+        { val: pending[idx] || 0, color: amber, offset: 0 },
+        { val: absent[idx] || 0, color: red, offset: barW + 3 },
+      ];
+      series.forEach(({ val, color, offset }) => {
+        const barH = ((bottom - top) * val) / max;
+        const x = centerX + offset - barW / 2;
+        const y = bottom - barH;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.roundRect ? ctx.roundRect(x, y, barW, barH, [4, 4, 0, 0]) : ctx.rect(x, y, barW, barH);
+        ctx.fill();
+      });
+      ctx.fillStyle = muted; ctx.textAlign = 'center';
+      ctx.fillText(label, centerX, height - 8);
+    });
+  };
+
+  const drawStudentDaily = () => {
+    const canvas = document.getElementById('student-daily-chart');
+    const empty = document.querySelector('[data-empty="student-daily"]');
+    if (!canvas) return;
+    const labels = data.daily_labels || [];
+    const present = data.daily_present || [];
+    const total = data.daily_total || [];
+    if (!labels.length) {
+      if (empty) empty.style.display = 'block';
+      return;
+    }
+    if (empty) empty.style.display = 'none';
+    const ctx = canvas.getContext('2d');
+    const width = canvas.clientWidth || 520;
+    const height = 220;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr; canvas.height = height * dpr; ctx.scale(dpr, dpr);
+    const left = 34, right = width - 14, top = 16, bottom = height - 30;
+    const max = Math.max(...total, ...present, 1);
+    const plotX = (i) => left + ((right - left) * (labels.length === 1 ? 0.5 : i / (labels.length - 1)));
+    const plotY = (v) => bottom - ((bottom - top) * v / max);
+
+    ctx.font = '10px system-ui';
+    ctx.strokeStyle = grid; ctx.lineWidth = 1;
+    for (let step = 0; step <= 3; step += 1) {
+      const y = top + ((bottom - top) * step / 3);
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      ctx.fillStyle = muted; ctx.textAlign = 'right';
+      ctx.fillText(String(Math.round(max - (max * step / 3))), left - 7, y + 3);
+    }
+
+    const drawSeries = (vals, color) => {
+      ctx.beginPath();
+      vals.forEach((v, i) => { const x = plotX(i), y = plotY(v); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+      vals.forEach((v, i) => { ctx.beginPath(); ctx.fillStyle = color; ctx.arc(plotX(i), plotY(v), 3.5, 0, Math.PI * 2); ctx.fill(); });
+    };
+    drawSeries(total, slate);
+    drawSeries(present, teal);
+    ctx.fillStyle = muted; ctx.textAlign = 'center';
+    labels.forEach((lbl, i) => ctx.fillText(lbl, plotX(i), height - 8));
+  };
+
+  drawLectureBars();
+  drawStudentDaily();
+  window.addEventListener('resize', () => { drawLectureBars(); drawStudentDaily(); });
+
   const distribution = document.getElementById('distribution-chart');
   if (distribution) {
     const ctx = distribution.getContext('2d');

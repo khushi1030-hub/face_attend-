@@ -1,4 +1,4 @@
-# Campus AI Attendance
+# FaceAttend
 
 A Django web application for managing a college student roster and marking attendance with real webcam-based face recognition. An administrator registers a student using one clear face image. The server validates the image, generates a `face_recognition` encoding, stores it privately with the student profile, and compares later webcam frames with registered encodings. Attendance is stored in SQLite during development, with database constraints preventing duplicate records for a student on the same day.
 

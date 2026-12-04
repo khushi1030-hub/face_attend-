@@ -6,19 +6,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <meta name="theme-color" content="#071321">
-  <title>{% block title %}Campus AI Attendance{% endblock %}</title>
+  <title>{% block title %}FaceAttend{% endblock %}</title>
   <link rel="icon" type="image/png" href="{% static 'images/project-logo.png' %}">
   <link rel="stylesheet" href="{% static 'css/style.css' %}?v={% now 'U' %}">
   <script defer src="{% static 'js/main.js' %}"></script>
   {% block extra_head %}{% endblock %}
 </head>
 <body>
-{% if user.is_authenticated and user.is_staff %}
+{% if user.is_authenticated and user.is_staff and not is_student_portal %}
 <div class="app-shell">
   <aside class="sidebar" id="sidebar" aria-label="Main navigation">
     <a class="brand" href="{% url 'dashboard' %}">
       <span class="brand-mark"><img src="{% static 'images/project-logo.png' %}" alt="" width="42" height="42"></span>
-      <span class="brand-copy"><strong>Campus<span>AI</span></strong><small>ATTENDANCE</small></span>
+      <span class="brand-copy"><strong>Face<span>Attend</span></strong><small>ATTENDANCE</small></span>
     </a>
     <div class="nav-caption">WORKSPACE</div>
     <nav class="primary-nav">

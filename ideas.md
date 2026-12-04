@@ -1,4 +1,4 @@
-# Design Direction — Campus AI Attendance
+# Design Direction — FaceAttend
 
 ## Direction source
 The user specified a **premium modern AI college attendance dashboard** with a dark-blue professional theme, glassmorphism, modern typography, responsiveness, sidebar and top navigation, dashboard cards, smooth hover animations, rounded components, subtle shadows, clean spacing, modern buttons, responsive tables and mobile support. This is the chosen direction; do not introduce a competing aesthetic.
@@ -14,7 +14,7 @@ The user specified a **premium modern AI college attendance dashboard** with a d
 - **Typography system:** system UI sans-serif stack for fast loading and reliable Unicode; larger semibold dashboard numbers; compact uppercase stat labels; highly legible table text.
 - **Brand essence:** trustworthy, practical, privacy-conscious campus operations.
 - **Brand voice:** concise, direct, respectful and helpful, especially for recognition/camera errors.
-- **Wordmark/logo:** compact “Campus AI Attendance” wordmark in the sidebar beside a simple attendance/face-scan symbol; the same mark is used as the favicon and platform project icon.
+- **Wordmark/logo:** compact “FaceAttend” wordmark in the sidebar beside a simple attendance/face-scan symbol; the same mark is used as the favicon and platform project icon.
 - **Signature brand color:** cool electric teal against deep navy, balanced with accessible contrast.
 
 ## Asset scope

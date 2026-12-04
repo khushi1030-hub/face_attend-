@@ -22,6 +22,11 @@ urlpatterns = [
     path("attendance/finalize/", views.finalize_session, name="finalize-session"),
     path("attendance/export.csv/", views.attendance_export, name="attendance-export"),
     path("settings/", views.settings_view, name="settings"),
+    path("student-portal/", views.student_portal, name="student-portal"),
+    path("student-portal/login/", views.student_portal_login, name="student-portal-login"),
+    path("student-portal/logout/", views.student_portal_logout, name="student-portal-logout"),
+    path("student-portal/photo/", views.student_portal_photo, name="student-portal-photo"),
+    path("student-portal/export.csv/", views.student_portal_export, name="student-portal-export"),
     path("manus-routes.json", views.route_manifest, name="route-manifest"),
     path("admin/", admin.site.urls),
 ]

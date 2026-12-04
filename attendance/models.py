@@ -1,5 +1,5 @@
-"""Database models for students, opened class days, and attendance."""
-from datetime import datetime
+"""Database models for students, lectures, opened class sessions, and attendance."""
+from datetime import date, datetime, time
 
 from django.conf import settings
 from django.db import models
@@ -28,9 +28,87 @@ class Student(models.Model):
         return f"{self.name} ({self.roll_number})"
 
 
+class Lecture(models.Model):
+    """Configurable class lecture slot with entry time window and scheduled start/end times."""
+
+    DEFAULT_SLOTS = (
+        (1, "First Lecture", time(9, 0), time(10, 0), time(9, 0), time(9, 15)),
+        (2, "Second Lecture", time(10, 15), time(11, 15), time(10, 15), time(10, 30)),
+        (3, "Third Lecture", time(11, 30), time(12, 30), time(11, 30), time(11, 45)),
+    )
+
+    lecture_number = models.PositiveSmallIntegerField(unique=True)
+    name = models.CharField(max_length=80)
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    entry_start_time = models.TimeField()
+    entry_end_time = models.TimeField()
+    is_active = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["lecture_number"]
+
+    @classmethod
+    def ensure_defaults(cls):
+        """Ensure First, Second, and Third Lecture records exist and return the queryset."""
+        if not cls.objects.exists():
+            for num, name, start, end, entry_start, entry_end in cls.DEFAULT_SLOTS:
+                cls.objects.get_or_create(
+                    lecture_number=num,
+                    defaults={
+                        "name": name,
+                        "start_time": start,
+                        "end_time": end,
+                        "entry_start_time": entry_start,
+                        "entry_end_time": entry_end,
+                    },
+                )
+        return cls.objects.all()
+
+    @property
+    def duration_minutes(self) -> int:
+        ref = date.today()
+        return max(int((datetime.combine(ref, self.end_time) - datetime.combine(ref, self.start_time)).total_seconds() // 60), 0)
+
+    def is_within_entry_window(self, current_time: time) -> bool:
+        return self.entry_start_time <= current_time <= self.entry_end_time
+
+    def is_entry_expired(self, current_time: time) -> bool:
+        return current_time > self.entry_end_time
+
+    def is_scheduled_ended(self, current_time: time) -> bool:
+        return current_time >= self.end_time
+
+    def phase_for_now(self, target_date: date, now_local: datetime) -> str:
+        """Return 'upcoming', 'entry_open', 'in_progress', or 'completed'."""
+        if target_date < now_local.date():
+            return "completed"
+        if target_date > now_local.date():
+            return "upcoming"
+        now_t = now_local.time()
+        if now_t >= self.end_time:
+            return "completed"
+        if self.entry_start_time <= now_t <= self.entry_end_time:
+            return "entry_open"
+        if now_t < self.entry_start_time:
+            return "upcoming"
+        return "in_progress"
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.start_time:%I:%M %p}–{self.end_time:%I:%M %p})"
+
+
 class AttendanceSession(models.Model):
-    """A class day explicitly opened by an admin via the Mark Attendance page."""
-    date = models.DateField(unique=True, default=timezone.localdate)
+    """A lecture session explicitly opened by an admin for a date."""
+    date = models.DateField(default=timezone.localdate)
+    lecture = models.ForeignKey(
+        Lecture,
+        on_delete=models.CASCADE,
+        related_name="sessions",
+        null=True,
+        blank=True,
+    )
     opened_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -42,14 +120,35 @@ class AttendanceSession(models.Model):
     created_at = models.DateTimeField(default=timezone.now, editable=False)
 
     class Meta:
-        ordering = ["-date"]
+        ordering = ["-date", "lecture__lecture_number"]
+        constraints = [
+            models.UniqueConstraint(fields=["date", "lecture"], name="unique_session_per_date_lecture"),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.lecture_id is None:
+            self.lecture = Lecture.ensure_defaults().order_by("lecture_number").first()
+        super().save(*args, **kwargs)
 
     @property
     def is_finalized(self) -> bool:
         return self.finalized_at is not None
 
+    @property
+    def is_lecture_completed(self) -> bool:
+        """Automatically consider the lecture completed once its scheduled ending time is reached."""
+        if self.is_finalized:
+            return True
+        now_local = timezone.localtime()
+        if self.date < now_local.date():
+            return True
+        if self.date == now_local.date() and self.lecture_id:
+            return now_local.time() >= self.lecture.end_time
+        return False
+
     def __str__(self) -> str:
-        return f"Attendance session — {self.date:%d %b %Y}"
+        lecture_label = self.lecture.name if self.lecture_id else "Session"
+        return f"{lecture_label} — {self.date:%d %b %Y}"
 
 
 class Attendance(models.Model):
@@ -60,22 +159,40 @@ class Attendance(models.Model):
 
     student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name="attendance_records")
     session = models.ForeignKey(AttendanceSession, on_delete=models.CASCADE, related_name="records")
+    lecture = models.ForeignKey(
+        Lecture,
+        on_delete=models.CASCADE,
+        related_name="attendance_records",
+        null=True,
+        blank=True,
+    )
     date = models.DateField(default=timezone.localdate)
     time = models.TimeField(null=True, blank=True)
     exit_time = models.TimeField(null=True, blank=True)
     last_scan_at = models.DateTimeField(null=True, blank=True)
+    entry_notified_at = models.DateTimeField(null=True, blank=True)
+    marked_manually = models.BooleanField(default=False)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.ABSENT)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
 
     class Meta:
         ordering = ["-date", "-last_scan_at", "-time", "student__name"]
         constraints = [
-            models.UniqueConstraint(fields=["student", "date"], name="unique_student_attendance_per_day"),
+            models.UniqueConstraint(
+                fields=["student", "date", "lecture"],
+                name="unique_student_attendance_per_lecture_day",
+            ),
         ]
         indexes = [
             models.Index(fields=["date", "status"], name="attendance_date_status_idx"),
             models.Index(fields=["student", "date"], name="attendance_student_date_idx"),
+            models.Index(fields=["lecture", "date"], name="attendance_lecture_date_idx"),
         ]
+
+    def save(self, *args, **kwargs):
+        if self.lecture_id is None and self.session_id:
+            self.lecture_id = self.session.lecture_id
+        super().save(*args, **kwargs)
 
     @property
     def duration_seconds(self) -> int | None:

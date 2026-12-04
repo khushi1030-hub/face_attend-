@@ -1,22 +1,40 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Mark Attendance · Campus AI Attendance{% endblock %}
+{% block title %}Mark Attendance · FaceAttend{% endblock %}
 {% block page_heading %}Mark Attendance{% endblock %}
 {% block content %}
-<section class="page-heading-row"><div><div class="eyebrow">LIVE RECOGNITION · {{ today_session.date|date:"l, d F Y" }}</div><h1>Mark attendance</h1><p class="muted">First scan records Entry Time (Pending). Next scan after {{ cooldown_seconds }}s cooldown records Exit Time and computes final status (min {{ min_attendance_minutes }} min).</p></div><div class="heading-actions">{% if not today_session.is_finalized %}<form method="post" action="{% url 'finalize-session' %}" onsubmit="return confirm('Finalize today\'s session? Remaining Pending students will be marked Absent.');" class="inline-action-form">{% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}"><button class="button button-secondary" type="submit">✓ Finalize session</button></form>{% endif %}<a class="button button-ghost" href="{% url 'attendance-records' %}">View records ↗</a></div></section>
-{% if today_session.is_finalized %}<div class="notice notice-info"><span class="notice-icon">!</span><div><strong>Today's session is finalized</strong><p>Attendance for {{ today_session.date|date:"d M Y" }} has been finalized and is locked against new scans.</p></div></div>{% endif %}
+<section class="page-heading-row"><div><div class="eyebrow">LIVE RECOGNITION · {{ today_session.date|date:"l, d F Y" }} · {{ selected_lecture.name|upper }}</div><h1>Mark attendance</h1><p class="muted">Entry allowed {{ selected_lecture.entry_start_time|time:"g:i A" }}–{{ selected_lecture.entry_end_time|time:"g:i A" }}. Lecture ends at {{ selected_lecture.end_time|time:"g:i A" }} ({{ selected_lecture.duration_minutes }} min).</p></div><div class="heading-actions"><a class="button button-ghost" href="{% url 'settings' %}">⚙ Lecture timings</a>{% if not today_session.is_finalized %}<form method="post" action="{% url 'finalize-session' %}" onsubmit="return confirm('Finalize {{ selected_lecture.name|escapejs }}? Remaining Pending students will be marked Absent.');" class="inline-action-form">{% csrf_token %}<input type="hidden" name="lecture_id" value="{{ selected_lecture.pk }}"><input type="hidden" name="next" value="{{ request.get_full_path }}"><button class="button button-secondary" type="submit">✓ Finalize lecture</button></form>{% endif %}<a class="button button-ghost" href="{% url 'attendance-records' %}">View records ↗</a></div></section>
+
+<div class="lecture-switcher-bar">
+  <span class="eyebrow">SELECT LECTURE:</span>
+  <div class="lecture-pills">
+    {% for lec in lectures %}
+    <a href="?lecture={{ lec.pk }}" class="mode-tab {% if lec.pk == selected_lecture.pk %}active{% endif %}">
+      <span>{{ lec.name }}</span>
+      <small class="muted">({{ lec.start_time|time:"g:i A" }}–{{ lec.end_time|time:"g:i A" }})</small>
+    </a>
+    {% endfor %}
+  </div>
+  <span class="status-pill {% if lecture_phase == 'entry_open' %}status-present{% elif lecture_phase == 'completed' %}status-active{% elif lecture_phase == 'in_progress' %}status-pending{% else %}status-absent{% endif %}">
+    <i></i>
+    {% if lecture_phase == 'entry_open' %}Entry Open{% elif lecture_phase == 'completed' %}Lecture Completed{% elif lecture_phase == 'in_progress' %}Entry Closed · In Progress{% else %}Upcoming{% endif %}
+  </span>
+</div>
+
+{% if today_session.is_finalized %}<div class="notice notice-info"><span class="notice-icon">!</span><div><strong>{{ selected_lecture.name }} is finalized</strong><p>Attendance for {{ selected_lecture.name }} on {{ today_session.date|date:"d M Y" }} is finalized and locked.</p></div></div>{% endif %}
 <div class="attendance-layout">
   <section class="panel camera-panel">
     <div class="panel-heading">
       <div>
-        <div class="eyebrow" id="camera-eyebrow">LIVE CAMERA · AUTO ENTRY / EXIT</div>
+        <div class="eyebrow" id="camera-eyebrow">LIVE CAMERA · {{ selected_lecture.name|upper }}</div>
         <h2 id="camera-heading">Position one student</h2>
-        <p class="muted" id="camera-subtitle">First recognition logs Entry (Pending). Re-recognition after exit logs Exit &amp; final status.</p>
+        <p class="muted" id="camera-subtitle">Entry window: {{ selected_lecture.entry_start_time|time:"g:i A" }} – {{ selected_lecture.entry_end_time|time:"g:i A" }}. Exit at/after {{ selected_lecture.end_time|time:"g:i A" }} marks Present.</p>
       </div>
       <span class="camera-active-pill off" id="camera-state"><i></i> CAMERA OFF</span>
     </div>
 
     <!-- Scan Mode Selector -->
+    <input type="hidden" id="selected-lecture-id" value="{{ selected_lecture.pk }}">
     <input type="hidden" id="current-scan-mode" value="auto">
     <div class="scan-mode-tabs" role="tablist">
       <button type="button" class="mode-tab active" id="mode-auto-btn" data-mode="auto" onclick="switchScanMode('auto')">
